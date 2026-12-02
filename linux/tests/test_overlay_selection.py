@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from qr_codes import QrCode
 from word_selection import Character, Word, WordIndex
 
 
@@ -17,7 +18,7 @@ def load_overlay():
     repository = types.ModuleType("gi.repository")
     keys = {name: index + 10 for index, name in enumerate((
         "Escape", "z", "Z", "Delete", "BackSpace", "a", "t", "r", "l", "Left", "Up",
-        "Right", "Down", "Return", "space"))}
+        "Right", "Down", "Return", "space", "q"))}
     repository.Gdk = types.SimpleNamespace(
         ModifierType=types.SimpleNamespace(BUTTON1_MASK=1, SHIFT_MASK=2, CONTROL_MASK=4),
         **{"KEY_" + name: value for name, value in keys.items()})
@@ -58,10 +59,17 @@ class OverlaySelectionTests(unittest.TestCase):
         overlay.start_character = 0
         overlay.before_drag = None
         overlay.actions = Mock()
+        overlay.action_buttons = {}
+        overlay.qr_codes = []
+        overlay.selected_qr = overlay.hover_qr = None
+        overlay.qr_actions = Mock()
+        overlay.qr_preview = Mock()
+        overlay.open_qr_button = Mock()
+        overlay.copy_qr_button = Mock()
+        overlay.get_focus = lambda: None
         overlay.status = Mock()
         overlay.surface = Mock()
         overlay.image_point = lambda x, y: (x, y)
-        overlay.commit = Mock()
 
     def gesture(self, first, last):
         event = lambda point: types.SimpleNamespace(button=1, x=point[0], y=point[1], state=1)
@@ -82,6 +90,35 @@ class OverlaySelectionTests(unittest.TestCase):
                                       state=self.module.Gdk.ModifierType.SHIFT_MASK)
         self.overlay.on_key(None, event)
         self.assertEqual(self.overlay.selection_text, "ne")
+
+    def test_smart_qr_tap_keyboard_and_undo_preserve_contents(self):
+        link = QrCode("https://example.com/scan", (20, 5, 40, 25))
+        text = QrCode("  scan this  ", (50, 5, 70, 25))
+        self.overlay.qr_codes = [link, text]
+        self.assertEqual(self.gesture((25, 15), (25, 15)), link.text)
+        self.overlay.open_qr_button.set_visible.assert_called_with(True)
+        self.assertTrue(self.overlay.on_key(None, types.SimpleNamespace(keyval=self.module.Gdk.KEY_q, state=0)))
+        self.assertEqual(self.overlay.selection_text, text.text)
+        self.overlay.open_qr_button.set_visible.assert_called_with(False)
+        self.overlay.undo()
+        self.assertEqual(self.overlay.selected_qr, link)
+        self.assertEqual(self.gesture((25, 15), (65, 15)), "one two")
+        self.overlay.mode = "text"
+        self.assertEqual(self.gesture((25, 15), (25, 15)), "n")
+        self.assertIsNone(self.overlay.selected_qr)
+
+    def test_qr_actions_only_open_web_links_and_copy_exact_text(self):
+        self.overlay.host = Mock()
+        self.overlay.destroy = Mock()
+        self.overlay.selected_qr = QrCode("  hello  ", (0, 0, 50, 50))
+        with patch.object(self.module, "copy_data") as copy, patch.object(self.module, "open_url") as open_url:
+            self.overlay.execute("copy_qr")
+            copy.assert_called_once_with(b"  hello  ", "text/plain;charset=utf-8")
+            self.overlay.execute("open_link")
+            open_url.assert_not_called()
+            self.overlay.selected_qr = QrCode("https://example.com/q", (0, 0, 50, 50))
+            self.overlay.execute("open_link")
+            open_url.assert_called_once_with("https://example.com/q")
 
 
 if __name__ == "__main__":

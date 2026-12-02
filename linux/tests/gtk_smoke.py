@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wayland_app import CaptureOverlay, WaylandHost
+from qr_codes import QrCode
 from word_selection import Character, Word
 from gi.repository import Gdk, GdkPixbuf, Gtk
 
@@ -44,6 +45,15 @@ def gesture(first, last):
 assert gesture((25, 15), (65, 15)) == "one two"
 overlay.set_mode("text")
 assert gesture((25, 15), (55, 15)) == "ne t"
+overlay.set_mode("smart")
+link = "https://example.com/scan"
+overlay.set_qr_codes([QrCode(link, (10, 10, 35, 35)), QrCode("  text  ", (50, 10, 75, 35))])
+assert gesture((25, 15), (25, 15)) == link
+assert overlay.qr_actions.get_visible() and overlay.open_qr_button.get_visible()
+assert gesture((65, 15), (65, 15)) == "  text  "
+assert overlay.qr_actions.get_visible() and not overlay.open_qr_button.get_visible()
+overlay.undo()
+assert overlay.selected_qr.text == link and overlay.open_qr_button.get_visible()
 overlay.destroy()
 
 # A tray host should not build the settings widgets until the user opens them.

@@ -20,6 +20,7 @@ internal sealed class CaptureSurface : Form
         public int LastWord { get; init; } = -1;
         public IReadOnlySet<int>? SelectedWords { get; init; }
         public OcrTextRange? CharacterRange { get; init; }
+        public QrCodeTarget? QrCode { get; init; }
         public bool AutoClassify { get; init; }
         public string Text { get; set; } = "";
         public bool TextReady { get; set; }
@@ -30,9 +31,13 @@ internal sealed class CaptureSurface : Form
     private readonly AppSettings _settings;
     private readonly NeuralOcrService _cropOcr = new();
     private readonly ScreenOcrPipeline _screenOcr = new();
-    private readonly CancellationTokenSource _ocrCancellation = new();
+    private readonly CancellationTokenSource _captureCancellation = new();
     private readonly FlowLayoutPanel _toolbar;
     private readonly FlowLayoutPanel _actions;
+    private readonly Panel _qrActions;
+    private readonly TextBox _qrPreview;
+    private readonly Button _openQrLink;
+    private readonly Button _copyQrContents;
     private readonly Stack<SelectionState?> _history = new();
     private readonly List<Point> _drawing = new();
     private IReadOnlyList<OcrHit> _hits = [];
@@ -40,6 +45,8 @@ internal sealed class CaptureSurface : Form
     private IReadOnlyList<TextGroup> _groups = [];
     private int[] _wordGroups = [];
     private OcrHitIndex _hitIndex = new([]);
+    private QrCodeTarget[] _qrTargets = [];
+    private QrCodeTarget? _hoverQr;
     private SelectionState? _selection;
     private SelectionMode _mode = SelectionMode.Smart;
     private Point? _start;
@@ -106,6 +113,43 @@ internal sealed class CaptureSurface : Form
         AddActionButton("Copy text", SelectionActionKind.CopyText);
         AddActionButton("Copy image", SelectionActionKind.CopyImage);
         Controls.Add(_actions);
+
+        _qrActions = new Panel
+        {
+            BackColor = _actions.BackColor,
+            Size = new Size(Math.Min(458, Math.Max(272, ClientSize.Width - 20)), 105),
+            Visible = false,
+            TabStop = false
+        };
+        _qrPreview = new TextBox
+        {
+            AccessibleName = "QR code contents",
+            ReadOnly = true,
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            BackColor = Color.FromArgb(20, 26, 41),
+            ForeColor = Color.White,
+            Font = Font,
+            Location = new Point(8, 8),
+            Size = new Size(_qrActions.Width - 16, 47),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        var qrButtons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 44,
+            Padding = new Padding(6, 0, 0, 0),
+            WrapContents = false
+        };
+        _openQrLink = MakeButton("Open link", 122);
+        _openQrLink.Click += (_, _) => ExecuteAction(SelectionActionKind.OpenLink);
+        _copyQrContents = MakeButton("Copy contents", 122);
+        _copyQrContents.Click += (_, _) => ExecuteAction(SelectionActionKind.CopyQrContents);
+        qrButtons.Controls.Add(_openQrLink);
+        qrButtons.Controls.Add(_copyQrContents);
+        _qrActions.Controls.Add(_qrPreview);
+        _qrActions.Controls.Add(qrButtons);
+        Controls.Add(_qrActions);
     }
 
     private void AddToolbarButton(string label, Action action)
@@ -141,17 +185,42 @@ internal sealed class CaptureSurface : Form
     {
         base.OnShown(e);
         Activate();
-        _ = RecognizeFrameAsync();
+        var image = _framePng;
+        _framePng = null;
+        if (image is null) return;
+        _ = ScanQrCodesAsync(image);
+        _ = RecognizeFrameAsync(image);
     }
 
-    private async Task RecognizeFrameAsync()
+    private async Task ScanQrCodesAsync(byte[] image)
     {
         try
         {
-            var image = _framePng;
-            _framePng = null;
-            if (image is null) return;
-            var detailed = await _screenOcr.RecognizeAsync(image, _ocrCancellation.Token);
+            var token = _captureCancellation.Token;
+            var targets = await Task.Run(() => ScreenQrScanner.FindCodes(image, token), token);
+            RunOnUi(() =>
+            {
+                _qrTargets = targets;
+                if (_mode == SelectionMode.Smart && targets.Length > 0)
+                {
+                    PositionToolbar();
+                    if (_selection is null) SetStatus("Click a highlighted QR code or press Q.");
+                    Invalidate();
+                }
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"QR recognition unavailable: {ex.Message}");
+        }
+    }
+
+    private async Task RecognizeFrameAsync(byte[] image)
+    {
+        try
+        {
+            var detailed = await _screenOcr.RecognizeAsync(image, _captureCancellation.Token);
             RunOnUi(() =>
             {
                 if (_selection is null && !_dragging)
@@ -170,9 +239,11 @@ internal sealed class CaptureSurface : Form
                 }
                 RebuildTextTargets();
                 if (_selection is null)
-                    SetStatus(_hits.Count == 0
-                        ? "No words found. Drag an area to select its image."
-                        : $"{_hits.Count} words ready. Tap/sweep text, or drag a text-free area for its image.");
+                    SetStatus(_mode == SelectionMode.Smart && _qrTargets.Length > 0
+                        ? "Click a highlighted QR code or press Q."
+                        : _hits.Count == 0
+                            ? "No words found. Drag an area to select its image."
+                            : $"{_hits.Count} words ready. Tap/sweep text, or drag a text-free area for its image.");
                 Invalidate();
             });
         }
@@ -189,9 +260,12 @@ internal sealed class CaptureSurface : Form
         _keyboardAnchor = null;
         _hoverWord = _hoverLine = -1;
         _hoverCharacter = null;
+        _hoverQr = null;
         Cursor = Cursors.Cross;
+        PositionToolbar();
         SetStatus(mode switch
         {
+            SelectionMode.Smart when _qrTargets.Length > 0 => "Click a highlighted QR code or press Q.",
             SelectionMode.Smart => "Smart mode: tap/sweep words or drag a text-free area to select its image.",
             SelectionMode.Text => "Text mode: tap a character or drag across recognized text.",
             SelectionMode.Rectangle => "Rectangle mode: drag around text or an image.",
@@ -209,7 +283,7 @@ internal sealed class CaptureSurface : Form
         using (var shade = new SolidBrush(Color.FromArgb(105, 0, 0, 0)))
             g.FillRectangle(shade, ClientRectangle);
 
-        if (_selection is not null)
+        if (_selection is not null && (_selection.QrCode is null || _mode != SelectionMode.Smart))
         {
             var state = g.Save();
             if (_selection.Polygon is { Count: >= 3 } polygon)
@@ -288,6 +362,21 @@ internal sealed class CaptureSurface : Form
 
             DrawFocus(g, _hoverWord, selectedWords, characterRange);
             if (_focusedWord != _hoverWord) DrawFocus(g, _focusedWord, selectedWords, characterRange);
+        }
+
+        if (_mode == SelectionMode.Smart && _qrTargets.Length > 0)
+        {
+            using var edge = new Pen(Color.FromArgb(20, 26, 41), 5);
+            using var border = new Pen(Color.FromArgb(104, 218, 255), 2);
+            using var active = new Pen(Color.White, 2);
+            foreach (var code in _qrTargets)
+            {
+                var bounds = code.Bounds;
+                g.DrawImage(_frame, bounds, bounds, GraphicsUnit.Pixel);
+                g.DrawRectangle(edge, bounds);
+                g.DrawRectangle(ReferenceEquals(code, _hoverQr) || ReferenceEquals(code, _selection?.QrCode)
+                    ? active : border, bounds);
+            }
         }
 
         if (_dragging && _start is not null && _drawing.Count > 0
@@ -386,16 +475,19 @@ internal sealed class CaptureSurface : Form
         base.OnMouseMove(e);
         if (!_dragging)
         {
-            var hover = _mode is SelectionMode.Smart or SelectionMode.Text ? FindWordAt(e.Location) : -1;
-            var line = _mode is SelectionMode.Smart or SelectionMode.Text ? FindGroupAt(e.Location, hover) : -1;
+            var qr = FindQrAt(e.Location);
+            var textMode = qr is null && (_mode is SelectionMode.Smart or SelectionMode.Text);
+            var hover = textMode ? FindWordAt(e.Location) : -1;
+            var line = textMode ? FindGroupAt(e.Location, hover) : -1;
             OcrTextPosition? character = _mode == SelectionMode.Text && hover >= 0
                 ? OcrSelection.PositionAt(_hits, hover, e.Location) : null;
-            if (hover != _hoverWord || line != _hoverLine)
+            if (hover != _hoverWord || line != _hoverLine || !ReferenceEquals(qr, _hoverQr))
             {
+                _hoverQr = qr;
                 _hoverWord = hover;
                 _hoverLine = line;
                 _hoverCharacter = character;
-                Cursor = hover >= 0 || line >= 0 ? Cursors.Hand : Cursors.Cross;
+                Cursor = qr is not null || hover >= 0 || line >= 0 ? Cursors.Hand : Cursors.Cross;
                 Invalidate();
             }
             else if (character != _hoverCharacter)
@@ -418,7 +510,8 @@ internal sealed class CaptureSurface : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_dragging || _hoverWord < 0 && _hoverLine < 0) return;
+        if (_dragging || _hoverQr is null && _hoverWord < 0 && _hoverLine < 0) return;
+        _hoverQr = null;
         _hoverWord = _hoverLine = -1;
         _hoverCharacter = null;
         Cursor = Cursors.Cross;
@@ -434,7 +527,9 @@ internal sealed class CaptureSurface : Form
         var end = Clamp(e.Location);
         try
         {
-            if (_mode is SelectionMode.Smart or SelectionMode.Text && _dragGroup is not null && _start is not null)
+            if (_start is { } start && IsTap(start, end) && FindQrAt(start) is { } qrCode)
+                SelectQrCode(qrCode);
+            else if (_mode is SelectionMode.Smart or SelectionMode.Text && _dragGroup is not null && _start is not null)
             {
                 var endWord = FindWordAt(end, extendHorizontally: true);
                 if (IsTap(_start.Value, end))
@@ -497,6 +592,24 @@ internal sealed class CaptureSurface : Form
         _dragWordStart = -1;
         _dragGroup = null;
         Invalidate();
+    }
+
+    private QrCodeTarget? FindQrAt(Point point) => _mode == SelectionMode.Smart
+        ? Array.Find(_qrTargets, target => target.Bounds.Contains(point)) : null;
+
+    private void SelectQrCode(QrCodeTarget code)
+    {
+        if (ReferenceEquals(code, _selection?.QrCode)) return;
+        Commit(new SelectionState
+        {
+            Mode = SelectionMode.Smart,
+            Bounds = code.Bounds,
+            ImagePng = SelectionImage.Crop(_frame, code.Bounds),
+            QrCode = code,
+            Text = code.Text,
+            TextReady = true
+        });
+        SetStatus("QR code selected. Review its contents or choose an action.");
     }
 
     private void SelectGroup(TextGroup group)
@@ -616,7 +729,7 @@ internal sealed class CaptureSurface : Form
     {
         try
         {
-            var document = await _cropOcr.RecognizeAsync(image, _ocrCancellation.Token);
+            var document = await _cropOcr.RecognizeAsync(image, _captureCancellation.Token);
             RunOnUi(() =>
             {
                 if (version != _selectionVersion || !ReferenceEquals(selection, _selection)) return;
@@ -646,7 +759,7 @@ internal sealed class CaptureSurface : Form
             var area = Rectangle.Intersect(new Rectangle(Point.Empty, _frame.Size),
                 new Rectangle(point.X - 120, point.Y - 55, 240, 110));
             var crop = SelectionImage.Crop(_frame, area);
-            var result = await _cropOcr.RecognizeAsync(crop, _ocrCancellation.Token, includeCharacters: true);
+            var result = await _cropOcr.RecognizeAsync(crop, _captureCancellation.Token, includeCharacters: true);
             RunOnUi(() =>
             {
                 if (version != _selectionVersion) return;
@@ -687,8 +800,7 @@ internal sealed class CaptureSurface : Form
         SaveHistory();
         _selection = selection;
         _selectionVersion++;
-        _actions.Visible = true;
-        PositionActions();
+        UpdateActions();
         Invalidate();
     }
 
@@ -698,8 +810,7 @@ internal sealed class CaptureSurface : Form
         _selection = _history.Pop();
         _keyboardAnchor = null;
         _selectionVersion++;
-        _actions.Visible = _selection is not null;
-        PositionActions();
+        UpdateActions();
         if (_selection is { TextReady: false, OcrImagePng: not null } pending)
             _ = RecognizeSelectionAsync(pending, pending.OcrImagePng, _selectionVersion);
         SetStatus(_selection is null ? "Selection undone." : "Previous selection restored.");
@@ -713,7 +824,7 @@ internal sealed class CaptureSurface : Form
         _selection = null;
         _keyboardAnchor = null;
         _selectionVersion++;
-        _actions.Visible = false;
+        UpdateActions();
         SetStatus("Selection cleared. Draw or tap again.");
         Invalidate();
     }
@@ -730,17 +841,44 @@ internal sealed class CaptureSurface : Form
         _history.Push(_selection);
     }
 
+    private void PositionToolbar()
+    {
+        var topLeft = new Point(14, 14);
+        if (_mode != SelectionMode.Smart || _qrTargets.Length == 0)
+        {
+            _toolbar.Location = topLeft;
+            return;
+        }
+
+        var right = Math.Max(14, ClientSize.Width - _toolbar.Width - 14);
+        var bottom = Math.Max(14, ClientSize.Height - _toolbar.Height - 14);
+        Point[] locations = [topLeft, new(right, 14), new(14, bottom), new(right, bottom)];
+        _toolbar.Location = locations.FirstOrDefault(location => !_qrTargets.Any(target =>
+            target.Bounds.IntersectsWith(new Rectangle(location, _toolbar.Size))), topLeft);
+    }
+
+    private void UpdateActions()
+    {
+        var qr = _selection?.QrCode;
+        _actions.Visible = _selection is not null && qr is null;
+        _qrPreview.Text = qr?.Text ?? "";
+        _openQrLink.Visible = qr is not null && SelectionActions.GetWebLink(qr.Text) is not null;
+        _qrActions.Visible = qr is not null;
+        PositionActions();
+    }
+
     private void PositionActions()
     {
         if (_selection is null) return;
+        Control panel = _selection.QrCode is null ? _actions : _qrActions;
         var area = _selection.Bounds;
-        var x = Math.Clamp(area.Left + (area.Width - _actions.Width) / 2, 10,
-            Math.Max(10, ClientSize.Width - _actions.Width - 10));
+        var x = Math.Clamp(area.Left + (area.Width - panel.Width) / 2, 10,
+            Math.Max(10, ClientSize.Width - panel.Width - 10));
         var below = area.Bottom + 12;
-        var y = below + _actions.Height <= ClientSize.Height - 10
-            ? below : Math.Max(68, area.Top - _actions.Height - 12);
-        _actions.Location = new Point(x, Math.Min(y, ClientSize.Height - _actions.Height - 10));
-        _actions.BringToFront();
+        var y = below + panel.Height <= ClientSize.Height - 10
+            ? below : Math.Max(68, area.Top - panel.Height - 12);
+        panel.Location = new Point(x, Math.Min(y, ClientSize.Height - panel.Height - 10));
+        panel.BringToFront();
     }
 
     private void ExecuteAction(SelectionActionKind kind)
@@ -823,12 +961,20 @@ internal sealed class CaptureSurface : Form
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (e.KeyCode == Keys.Escape) { Close(); e.Handled = true; }
+        else if (_qrPreview.Focused) { base.OnKeyDown(e); return; }
         else if (e.Control && e.KeyCode == Keys.Z) { Undo(); e.Handled = true; }
         else if (e.KeyCode is Keys.Delete or Keys.Back) { ClearSelection(); e.Handled = true; }
         else if (e.KeyCode == Keys.A) { SetMode(SelectionMode.Smart); e.Handled = true; }
         else if (e.KeyCode == Keys.T) { SetMode(SelectionMode.Text); e.Handled = true; }
         else if (e.KeyCode == Keys.R) { SetMode(SelectionMode.Rectangle); e.Handled = true; }
         else if (e.KeyCode == Keys.L) { SetMode(SelectionMode.Lasso); e.Handled = true; }
+        else if (e.KeyCode == Keys.Q && _mode == SelectionMode.Smart && _qrTargets.Length > 0)
+        {
+            var selected = Array.IndexOf(_qrTargets, _selection?.QrCode);
+            SelectQrCode(_qrTargets[(selected + 1) % _qrTargets.Length]);
+            _copyQrContents.Select();
+            e.Handled = true;
+        }
         else if ((_mode is SelectionMode.Smart or SelectionMode.Text) && _hits.Count > 0
             && e.KeyCode is Keys.Left or Keys.Right or Keys.Up or Keys.Down)
         {
@@ -881,10 +1027,12 @@ internal sealed class CaptureSurface : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (_toolbar is null) return;
+        if (_qrActions is null) return;
         _toolbar.Width = Math.Min(314, Math.Max(200, ClientSize.Width - 28));
         _actions.Width = Math.Min(690, Math.Max(240, ClientSize.Width - 20));
         _actions.Height = ClientSize.Width < 700 ? 92 : 52;
+        _qrActions.Width = Math.Min(458, Math.Max(272, ClientSize.Width - 20));
+        PositionToolbar();
         PositionActions();
     }
 
@@ -893,8 +1041,8 @@ internal sealed class CaptureSurface : Form
         if (disposing && !_resourcesDisposed)
         {
             _resourcesDisposed = true;
-            _ocrCancellation.Cancel();
-            _ocrCancellation.Dispose();
+            _captureCancellation.Cancel();
+            _captureCancellation.Dispose();
             _framePng = null;
             _frame.Dispose();
         }

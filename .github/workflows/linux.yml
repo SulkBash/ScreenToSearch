@@ -13,13 +13,13 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check Python syntax
         run: python3 -m compileall -q linux
-      - name: Run Linux unit tests
-        run: python3 -m unittest discover -s linux/tests -v
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Install v6 OCR runtime
-        run: python -m pip install "rapidocr>=3.10.0" onnxruntime
+      - name: Install v6 OCR runtime and QR decoder
+        run: python -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"
+      - name: Run Linux unit tests
+        run: python -m unittest discover -s linux/tests -v
       - name: Recognize text with packaged PP-OCRv6 models
         run: python linux/tests/ocr_smoke.py
       - name: Install GTK smoke dependencies

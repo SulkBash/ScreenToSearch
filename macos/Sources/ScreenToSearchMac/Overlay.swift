@@ -12,6 +12,8 @@ enum OverlayAction: String {
     case copyImage = "Copy image"
     case search = "Search text"
     case translate = "Translate"
+    case openLink = "Open link"
+    case copyQrContents = "Copy contents"
 }
 
 struct TextPosition: Comparable {
@@ -71,11 +73,13 @@ final class CaptureSurface: NSView {
             needsDisplay = true
         }
     }
-    var mode: SelectionMode = .smart { didSet { needsDisplay = true } }
+    var mode: SelectionMode = .smart { didSet { updateQrTargets() } }
     var selected = Set<Int>() { didSet { needsDisplay = true } }
     var characterRange: CharacterRange? { didSet { needsDisplay = true } }
     var selectionRect: CGRect? { didSet { needsDisplay = true } }
     var lasso: [CGPoint] = [] { didSet { needsDisplay = true } }
+    var qrCodes: [ScreenQrCode] = [] { didSet { updateQrTargets() } }
+    private(set) var selectedQr: ScreenQrCode? { didSet { updateQrPanel(); needsDisplay = true } }
     var action: ((OverlayAction, CaptureSurface) -> Void)?
     var close: (() -> Void)?
     private var start: CGPoint?
@@ -83,13 +87,19 @@ final class CaptureSurface: NSView {
     private var focusedCharacter = 0
     private var keyboardAnchor: TextPosition?
     private var wordCells: [GridCell: [Int]] = [:]
-    private var undoSelection: (Set<Int>, CGRect?, [CGPoint], CharacterRange?)?
+    private var undoSelection: (Set<Int>, CGRect?, [CGPoint], CharacterRange?, ScreenQrCode?)?
     private var toolbar: NSStackView!
+    private var toolbarTop: NSLayoutConstraint!
+    private var toolbarBottom: NSLayoutConstraint!
+    private var qrPanel: NSStackView!
+    private var qrPreview: NSTextView!
+    private var openQrButton: NSButton!
 
     init(frame: CGRect, image: CGImage) {
         self.image = image
         super.init(frame: frame)
         buildToolbar()
+        buildQrPanel()
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(frame:image:)") }
@@ -99,6 +109,10 @@ final class CaptureSurface: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildWordIndex()
+        if qrPanel != nil {
+            updateQrTargets()
+            updateQrPanel()
+        }
     }
 
     private var imageSize: CGSize { CGSize(width: image.width, height: image.height) }
@@ -128,8 +142,10 @@ final class CaptureSurface: NSView {
         toolbar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95).cgColor
         toolbar.layer?.cornerRadius = 8
         addSubview(toolbar)
+        toolbarTop = toolbar.topAnchor.constraint(equalTo: topAnchor, constant: -14)
+        toolbarBottom = toolbar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: 14)
         NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            toolbarTop,
             toolbar.centerXAnchor.constraint(equalTo: centerXAnchor),
             toolbar.heightAnchor.constraint(equalToConstant: 42),
         ])
@@ -151,6 +167,78 @@ final class CaptureSurface: NSView {
         toolbar.addArrangedSubview(closeButton)
     }
 
+    private func buildQrPanel() {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.hasVerticalScroller = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        qrPreview = scroll.documentView as? NSTextView
+        qrPreview.isEditable = false
+        qrPreview.isSelectable = true
+        qrPreview.isRichText = false
+        qrPreview.setAccessibilityLabel("QR code contents")
+        openQrButton = NSButton(title: OverlayAction.openLink.rawValue, target: self, action: #selector(openQrLink))
+        let copy = NSButton(title: OverlayAction.copyQrContents.rawValue, target: self, action: #selector(copyQrContents))
+        let buttons = NSStackView(views: [openQrButton, copy])
+        qrPanel = NSStackView(views: [scroll, buttons])
+        qrPanel.translatesAutoresizingMaskIntoConstraints = true
+        qrPanel.orientation = .vertical
+        qrPanel.alignment = .leading
+        qrPanel.spacing = 6
+        qrPanel.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        qrPanel.wantsLayer = true
+        qrPanel.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        qrPanel.layer?.cornerRadius = 8
+        qrPanel.isHidden = true
+        addSubview(qrPanel)
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalTo: qrPanel.widthAnchor, constant: -16),
+            scroll.heightAnchor.constraint(equalToConstant: 54),
+        ])
+    }
+
+    private func updateQrTargets() {
+        let width = toolbar.fittingSize.width
+        let top = CGRect(x: bounds.midX - width / 2, y: bounds.maxY - 56, width: width, height: 42)
+        let bottom = CGRect(x: top.minX, y: bounds.minY + 14, width: width, height: 42)
+        let targets = mode == .smart ? qrCodes.map { $0.rect(in: bounds) } : []
+        let useBottom = targets.contains { $0.intersects(top) } && !targets.contains { $0.intersects(bottom) }
+        if useBottom {
+            toolbarTop.isActive = false
+            toolbarBottom.isActive = true
+        } else {
+            toolbarBottom.isActive = false
+            toolbarTop.isActive = true
+        }
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
+    private func updateQrPanel() {
+        guard let code = selectedQr else { qrPanel.isHidden = true; return }
+        qrPreview.string = code.text
+        qrPreview.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        openQrButton.isHidden = code.webURL == nil
+        let rect = code.rect(in: bounds)
+        let width = max(1, min(428, bounds.width - 20))
+        let height: CGFloat = 105
+        let below = rect.minY - height - 12
+        let proposedY = below >= bounds.minY + 10 ? below : rect.maxY + 12
+        let x = min(max(rect.midX - width / 2, bounds.minX + 10), bounds.maxX - width - 10)
+        let y = min(max(proposedY, bounds.minY + 10), bounds.maxY - height - 10)
+        qrPanel.frame = CGRect(x: x, y: y, width: width, height: height)
+        qrPanel.isHidden = false
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if mode == .smart {
+            for code in qrCodes { addCursorRect(code.rect(in: bounds), cursor: .pointingHand) }
+        }
+    }
+
+    @objc private func openQrLink() { action?(.openLink, self) }
+    @objc private func copyQrContents() { action?(.copyQrContents, self) }
+
     @objc private func changeMode(_ sender: NSButton) {
         mode = SelectionMode.allCases[sender.tag]
         selected.removeAll()
@@ -158,6 +246,7 @@ final class CaptureSurface: NSView {
         keyboardAnchor = nil
         selectionRect = nil
         lasso.removeAll()
+        selectedQr = nil
     }
 
     @objc private func performAction(_ sender: NSButton) {
@@ -169,7 +258,8 @@ final class CaptureSurface: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        NSImage(cgImage: image, size: bounds.size).draw(in: bounds)
+        let screenshot = NSImage(cgImage: image, size: bounds.size)
+        screenshot.draw(in: bounds)
         NSColor.black.withAlphaComponent(0.12).setFill()
         bounds.fill()
         for index in selected where words.indices.contains(index) {
@@ -193,12 +283,29 @@ final class CaptureSurface: NSView {
             path.lineWidth = 2
             path.stroke()
         }
+        if mode == .smart {
+            for code in qrCodes {
+                let outline = NSBezierPath(rect: code.rect(in: bounds))
+                NSGraphicsContext.saveGraphicsState()
+                outline.addClip()
+                screenshot.draw(in: bounds)
+                NSGraphicsContext.restoreGraphicsState()
+                NSColor.black.withAlphaComponent(0.85).setStroke()
+                outline.lineWidth = 5
+                outline.stroke()
+                (code == selectedQr ? NSColor.white : NSColor.systemCyan).setStroke()
+                outline.lineWidth = 2
+                outline.stroke()
+            }
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if toolbar.frame.contains(point) { return }
-        undoSelection = (selected, selectionRect, lasso, characterRange)
+        window?.makeFirstResponder(self)
+        rememberSelection()
+        selectedQr = nil
         start = point
         characterRange = nil
         keyboardAnchor = nil
@@ -230,6 +337,7 @@ final class CaptureSurface: NSView {
         }
         let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                           width: abs(start.x - end.x), height: abs(start.y - end.y))
+        if rect.width <= 3, rect.height <= 3, selectQr(at: start) { return }
         if mode == .rectangle {
             selectionRect = rect.width > 3 && rect.height > 3 ? rect : nil
             selected = Set(words.indices.filter { rect.contains(center(of: words[$0])) })
@@ -243,6 +351,26 @@ final class CaptureSurface: NSView {
             selected = Set(words.indices.filter { rect.contains(center(of: words[$0])) })
             if mode == .text || !selected.isEmpty { selectionRect = nil }
         }
+    }
+
+    private func rememberSelection() {
+        undoSelection = (selected, selectionRect, lasso, characterRange, selectedQr)
+    }
+
+    @discardableResult
+    func selectQr(at point: CGPoint) -> Bool {
+        guard mode == .smart, let code = qrCodes.first(where: { $0.rect(in: bounds).contains(point) }) else { return false }
+        selectQr(code)
+        return true
+    }
+
+    private func selectQr(_ code: ScreenQrCode) {
+        selected.removeAll()
+        characterRange = nil
+        keyboardAnchor = nil
+        selectionRect = nil
+        lasso.removeAll()
+        selectedQr = code
     }
 
     // Smart mode preserves whole-word drags; Text mode can select inside a recognized word.
@@ -435,6 +563,7 @@ final class CaptureSurface: NSView {
                 selectionRect = previous.1
                 lasso = previous.2
                 characterRange = previous.3
+                selectedQr = previous.4
                 keyboardAnchor = nil
             }
             return
@@ -444,11 +573,17 @@ final class CaptureSurface: NSView {
         case "t": mode = .text; keyboardAnchor = nil
         case "r": mode = .rectangle
         case "l": mode = .lasso
+        case "q" where mode == .smart && !qrCodes.isEmpty && !event.modifierFlags.contains(.command):
+            let index = selectedQr.flatMap { qrCodes.firstIndex(of: $0) } ?? -1
+            rememberSelection()
+            selectQr(qrCodes[(index + 1) % qrCodes.count])
         case "\u{1b}": close?()
         case "\u{7f}":
             selected.removeAll(); selectionRect = nil; lasso.removeAll(); characterRange = nil; keyboardAnchor = nil
+            selectedQr = nil
         case "\r":
             if words.indices.contains(focused) {
+                selectedQr = nil
                 selected = [focused]
                 if mode == .text {
                     let position = TextPosition(word: focused, character: focusedCharacter)
@@ -468,7 +603,8 @@ final class CaptureSurface: NSView {
                     next = TextPosition(word: index, character: min(focusedCharacter,
                         max(1, words[index].characters?.count ?? 0) - 1))
                 }
-                undoSelection = (selected, selectionRect, lasso, characterRange)
+                rememberSelection()
+                selectedQr = nil
                 focused = next.word
                 focusedCharacter = next.character
                 if mode == .text {

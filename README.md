@@ -30,9 +30,12 @@ While waiting in the tray, the app uses keyboard events rather than polling and 
 
 The default **Smart** mode selects whole words. In **Text** mode, click or drag across individual recognized characters when character positions are available. Use **Rectangle** to draw a box or **Lasso** to draw around an area. The toolbar shows Smart and Text; the keyboard shortcuts below give you all four modes.
 
+Smart mode also highlights QR codes found on the screen. Click a highlighted code to preview its contents. Choose **Open link** for a web address or **Copy contents** for any recognized QR text. QR decoding runs locally.
+
 | Key | What it does |
 | --- | --- |
 | `A`, `T`, `R`, `L` | Switch to Smart, Text, Rectangle, or Lasso |
+| `Q` | Select the next detected QR code in Smart mode |
 | Arrow keys | Move between recognized words; in Text mode, Left/Right move by character |
 | `Shift` + arrow keys | Extend or contract a character selection in Text mode |
 | `Enter` | Select the focused word or character |
@@ -84,7 +87,7 @@ The OCR lifecycle check takes just over a minute. It verifies loading on demand,
 
 The Linux entry point is [linux/screen_to_search.py](linux/screen_to_search.py). The GTK app uses the same fullscreen, darkened OCR overlay on GNOME, KDE Plasma, X11 desktops, and other Wayland compositors. It uses the bundled PP-OCRv6 models through RapidOCR for Python. Install Python 3, GTK 3's Python introspection package, `python3-gi`, `python3-cairo`, `python3-gi-cairo`, RapidOCR 3.10 or newer, `onnxruntime`, and `wl-clipboard` on Wayland or `xclip` on X11. An AppIndicator library provides a panel icon where the desktop supports one; otherwise, launch the app again to reopen Settings. Keep `linux/models/v6` beside the scripts.
 
-Download `ScreenToSearch-linux.zip` from the [Releases page](../../releases) and extract it, or use this repository checkout. Install Python packages into the environment used by the launcher (`python3 -m pip install "rapidocr>=3.10.0" onnxruntime`). Package names vary by distribution; on Debian or Ubuntu the GTK and indicator introspection packages are commonly `gir1.2-gtk-3.0` and `gir1.2-ayatanaappindicator3-0.1`.
+Download `ScreenToSearch-linux.zip` from the [Releases page](../../releases) and extract it, or use this repository checkout. Install Python packages into the environment used by the launcher (`python3 -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"`). Package names vary by distribution. On Debian or Ubuntu the GTK and indicator introspection packages are commonly `gir1.2-gtk-3.0` and `gir1.2-ayatanaappindicator3-0.1`.
 
 Linux loads OCR on demand and releases the shared engine after 60 seconds without recognition. Requests are serialized so recognition and unloading cannot overlap. OCR workers sleep between tasks, and temporary inference buffers are not retained in a CPU memory arena. When a tray icon is available, Settings widgets are created only when first opened. The X11 shortcut listener blocks on events and an explicit shutdown signal instead of waking five times per second to poll.
 
@@ -94,6 +97,8 @@ python3 linux/screen_to_search.py --install-desktop
 ```
 
 Launch **Screen to Search** from your desktop's app launcher. The install step copies the scripts and v6 models into your local data directory and creates a desktop identity for portal permissions. Hold the assigned shortcut for the duration configured in Settings (350 ms by default), or choose **Capture** from the indicator or Settings. A darkened fullscreen overlay opens on each monitor. In Smart mode, click or drag across whole words; Text mode can select individual recognized characters. Use Rectangle or Lasso to select an area, then choose **Copy text**, **Copy image**, **Search text**, or **Translate**. Settings also controls search engine, translation language, shortcut enablement, and launch at sign-in.
+
+With `zxing-cpp` installed, Smart mode highlights QR codes in the GTK overlay on Wayland and X11. Click a code or press `Q` to select one, then choose **Open link** for a web address or **Copy contents** for the decoded text.
 
 | Session | Fullscreen capture | Hold shortcut |
 | --- | --- | --- |
@@ -117,6 +122,8 @@ Other compositors with press and release bindings can call the same two commands
 
 The native macOS menu bar app requires macOS 14 or newer. It captures each display with ScreenCaptureKit, uses the bundled PP-OCRv6 models for word selection, and offers Smart, Text, Rectangle, and Lasso modes. Smart mode selects whole words; Text mode can select individual recognized characters. Copy text or an image, search, and translate from the fullscreen overlay. The hold shortcut defaults to **Control+Option+Space**; the menu bar icon lets you change it to F8, F9, F10, or Caps Lock and adjust the hold duration.
 
+Smart mode uses macOS Vision to highlight QR codes. Click a code or press `Q` to select one, then choose **Open link** for a web address or **Copy contents** for the decoded text.
+
 To build a `.app` from source on a Mac, install Xcode command line tools and Python 3, then run from the repository root:
 
 ```sh
@@ -131,7 +138,7 @@ The macOS OCR helper runs only for a recognition request and exits when finished
 
 ## Privacy and limitations
 
-Screen capture and text recognition happen locally. The app doesn't upload screenshots. **Search text** and **Translate** open your browser with the selected text when you choose those actions.
+Screen capture, text recognition, and QR decoding happen locally. The app doesn't upload screenshots. **Search text** and **Translate** open your browser with the selected text when you choose those actions.
 
 You can choose a text recognition language in Settings or leave it on automatic. Recognition can miss small or low-contrast text, and Windows may show protected content as a blank area in a capture.
 

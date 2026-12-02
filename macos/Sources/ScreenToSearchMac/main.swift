@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 import ScreenCaptureKit
 import ServiceManagement
 
@@ -221,6 +222,16 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                                                  action: { [weak self] choice, surface in self?.perform(choice, on: surface) },
                                                  close: { [weak self] in self?.dismissOverlays() })
                     overlays.append(overlay)
+                    DispatchQueue.global(qos: .userInitiated).async { [weak overlay] in
+                        do {
+                            let codes = try ScreenQrScanner.recognize(image)
+                            Task { @MainActor in
+                                if let overlay, overlay.isVisible { overlay.surface.qrCodes = codes }
+                            }
+                        } catch {
+                            NSLog("QR recognition unavailable: %@", error.localizedDescription)
+                        }
+                    }
                     DispatchQueue.global(qos: .userInitiated).async {
                         do {
                             let words = try OCRBridge.recognize(image)
@@ -239,6 +250,13 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
 
     private func perform(_ action: OverlayAction, on surface: CaptureSurface) {
         switch action {
+        case .openLink:
+            guard let url = surface.selectedQr?.webURL else { showError("Select a QR code with a web link."); return }
+            guard NSWorkspace.shared.open(url) else { showError("Could not open the web link."); return }
+        case .copyQrContents:
+            guard let code = surface.selectedQr else { showError("Select a QR code first."); return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code.text, forType: .string)
         case .copyText:
             guard !surface.selectedText.isEmpty else { showError("Select text first."); return }
             NSPasteboard.general.clearContents()
@@ -326,7 +344,39 @@ if CommandLine.arguments.contains("--overlay-selftest") {
         surface.lasso = [CGPoint(x: 5, y: 150), CGPoint(x: 75, y: 150),
                          CGPoint(x: 70, y: 185), CGPoint(x: 5, y: 185)]
         precondition(surface.selectedImage?.tiffRepresentation != nil, "Lasso image mask failed")
-        print("macOS overlay word selection, image crop, and lasso mask passed")
+
+        let context = CGContext(data: nil, width: 720, height: 480, bitsPerComponent: 8,
+                                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 720, height: 480))
+        context.interpolationQuality = .none
+        let ciContext = CIContext()
+        let link = "https://example.com/screen-to-search"
+        let text = "  Scan these words  "
+        func drawQr(_ payload: String, at point: CGPoint) -> CGPoint {
+            let filter = CIFilter(name: "CIQRCodeGenerator")!
+            filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+            let code = filter.outputImage!
+            let size = code.extent.size
+            let rect = CGRect(x: point.x, y: point.y, width: 5 * size.width, height: 5 * size.height)
+            context.draw(ciContext.createCGImage(code, from: code.extent)!, in: rect)
+            return CGPoint(x: rect.midX / 2, y: rect.midY / 2)
+        }
+        let webPoint = drawQr(link, at: CGPoint(x: 30, y: 265))
+        let textPoint = drawQr(text, at: CGPoint(x: 420, y: 55))
+        let snapshot = context.makeImage()!
+        let qrSurface = CaptureSurface(frame: CGRect(x: 0, y: 0, width: 360, height: 240), image: snapshot)
+        qrSurface.qrCodes = try! ScreenQrScanner.recognize(snapshot)
+        precondition(qrSurface.qrCodes.count == 2, "Vision must find both on-screen QR codes")
+        precondition(qrSurface.selectQr(at: webPoint), "QR hit-testing must match the scaled screen position")
+        precondition(qrSurface.selectedQr?.webURL?.absoluteString == link, "QR links must retain their destination")
+        precondition(qrSurface.selectQr(at: textPoint), "Plain-text QR selection failed")
+        precondition(qrSurface.selectedQr?.text == text && qrSurface.selectedQr?.webURL == nil,
+                     "Plain-text QR contents must be preserved without a URL action")
+        qrSurface.mode = .text
+        precondition(!qrSurface.selectQr(at: webPoint), "QR targets must only be interactive in Smart mode")
+        print("macOS overlay word selection, image crop, lasso mask, and Smart QR selection passed")
     }
 } else if CommandLine.arguments.contains("--check") {
     let resources = OCRBridge.resources
