@@ -25,6 +25,12 @@ NuGet dependencies used by the app:
   SkiaSharp 3.119.1 and native assets — MIT
   System.Numerics.Tensors 9.0.0 — MIT
 
+The Windows QR scanner uses ZXing.Net 0.16.11, a port of ZXing, under
+Apache License 2.0 (see APACHE-2.0-LICENSE.txt).
+  https://github.com/micjahn/ZXing.Net
+The GTK QR scanner uses ZXing-C++ under Apache License 2.0.
+  https://github.com/zxing-cpp/zxing-cpp
+
 RapidOcrNet's upstream notice:
   Based on source code originally developed in the RapidOCR project (Apache-2.0).
     https://github.com/RapidAI/RapidOCR

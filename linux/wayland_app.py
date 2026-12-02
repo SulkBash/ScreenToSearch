@@ -19,10 +19,11 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
 from screen_to_search import (APP_ID, SEARCH_URLS, autostart_path, copy_data, load_settings,
-                              open_text, save_settings, set_autostart, wayland_desktop)
+                              open_text, open_url, save_settings, set_autostart, wayland_desktop)
 from desktop_backends import (ExternalShortcut, X11Shortcut, capture_fullscreen,
                               runtime_paths, send_command)
 from v6_ocr import recognize_text, recognize_words
+from qr_codes import QrCode, find_qr_codes, web_link
 from word_selection import (WordIndex, bounds_for_indices, character_at, character_range_words,
                             monitor_crops, move_character, text_for_character_range, text_for_indices)
 
@@ -178,6 +179,9 @@ class CaptureOverlay(Gtk.Window):
         self.selected = set()
         self.character_range = None
         self.selection_text = ""
+        self.qr_codes = []
+        self.selected_qr = None
+        self.hover_qr = None
         self.rect = None
         self.polygon = None
         self.drawing = []
@@ -237,6 +241,7 @@ class CaptureOverlay(Gtk.Window):
             button.connect("clicked", lambda _button, action=callback: action())
             toolbar.pack_start(button, False, False, 0)
         overlay.add_overlay(toolbar)
+        self.toolbar = toolbar
 
         self.status = Gtk.Label(label="Reading screen text…")
         self.status.set_halign(Gtk.Align.CENTER)
@@ -244,6 +249,7 @@ class CaptureOverlay(Gtk.Window):
         self.status.set_margin_top(70)
         self.status.get_style_context().add_class("sts-status")
         overlay.add_overlay(self.status)
+        overlay.set_overlay_pass_through(self.status, True)
 
         actions = Gtk.Box(spacing=6)
         actions.set_halign(Gtk.Align.CENTER)
@@ -259,9 +265,32 @@ class CaptureOverlay(Gtk.Window):
             self.action_buttons[kind] = button
         overlay.add_overlay(actions)
         self.actions = actions
-        self.actions.hide()
+
+        self.qr_actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.qr_actions.set_halign(Gtk.Align.CENTER)
+        self.qr_actions.set_valign(Gtk.Align.END)
+        self.qr_actions.set_margin_bottom(18)
+        self.qr_actions.get_style_context().add_class("sts-actions")
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_size_request(376, 56)
+        self.qr_preview = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.CHAR, accepts_tab=False)
+        self.qr_preview.get_accessible().set_name("QR code contents")
+        scroll.add(self.qr_preview)
+        self.qr_actions.pack_start(scroll, True, True, 0)
+        buttons = Gtk.Box(spacing=6)
+        self.open_qr_button = Gtk.Button(label="Open link")
+        self.open_qr_button.connect("clicked", lambda *_: self.execute("open_link"))
+        self.copy_qr_button = Gtk.Button(label="Copy contents")
+        self.copy_qr_button.connect("clicked", lambda *_: self.execute("copy_qr"))
+        buttons.pack_start(self.open_qr_button, False, False, 0)
+        buttons.pack_start(self.copy_qr_button, False, False, 0)
+        self.qr_actions.pack_start(buttons, False, False, 0)
+        overlay.add_overlay(self.qr_actions)
         self.show_all()
-        self.actions.hide()
+        for panel in (self.actions, self.qr_actions):
+            panel.set_no_show_all(True)
+            panel.hide()
         self.present()
 
     def transform(self):
@@ -286,7 +315,7 @@ class CaptureOverlay(Gtk.Window):
         cr.paint()
         cr.set_source_rgba(0, 0, 0, 0.38)
         cr.paint()
-        bounds = self.rect or self.selected_bounds()
+        bounds = self.selected_bounds() if self.selected_qr else self.rect or self.selected_bounds()
         if bounds:
             cr.save()
             if self.polygon and len(self.polygon) >= 3:
@@ -320,7 +349,7 @@ class CaptureOverlay(Gtk.Window):
             cr.set_source_rgba(0.1, 0.4, 1.0, 0.9)
             cr.rectangle(word.x, word.y, word.width, word.height)
             cr.stroke()
-        if self.rect:
+        if self.rect and not self.selected_qr:
             x0, y0, x1, y1 = self.rect
             cr.set_source_rgba(0.15, 0.55, 1.0, 0.23)
             cr.rectangle(x0, y0, x1 - x0, y1 - y0)
@@ -333,6 +362,19 @@ class CaptureOverlay(Gtk.Window):
                 cr.line_to(*point)
             cr.set_source_rgb(1, 1, 1)
             cr.stroke()
+        if self.mode == "smart":
+            for code in self.qr_codes:
+                x0, y0, x1, y1 = code.bounds
+                cr.rectangle(x0, y0, x1 - x0, y1 - y0)
+                Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+                cr.fill_preserve()
+                cr.set_source_rgb(0.08, 0.10, 0.16)
+                cr.set_line_width(5 / self.scale)
+                cr.stroke_preserve()
+                border = (1, 1, 1) if code in (self.selected_qr, self.hover_qr) else (0.41, 0.85, 1.0)
+                cr.set_source_rgb(*border)
+                cr.set_line_width(2 / self.scale)
+                cr.stroke()
         return False
 
     def word_at(self, x, y, extend=False):
@@ -356,9 +398,11 @@ class CaptureOverlay(Gtk.Window):
         self.selected.clear()
         self.character_range = None
         self.selection_text = ""
+        self.selected_qr = None
         self.rect = None
         self.polygon = [(x, y)] if self.mode == "lasso" else None
         self.actions.hide()
+        self.qr_actions.hide()
         if self.start_word is not None:
             self.selected.add(self.start_word)
             self.focused_word, self.focused_character = self.start_word, self.start_character
@@ -370,6 +414,15 @@ class CaptureOverlay(Gtk.Window):
 
     def on_motion(self, _surface, event):
         if self.start_point is None or not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            if self.qr_codes:
+                code = self.qr_at(*self.image_point(event.x, event.y))
+                if code != self.hover_qr:
+                    self.hover_qr = code
+                    window = self.surface.get_window()
+                    if window is not None:
+                        cursor = Gdk.Cursor.new_from_name(window.get_display(), "pointer") if code else None
+                        window.set_cursor(cursor)
+                    self.surface.queue_draw()
             return False
         x, y = self.image_point(event.x, event.y)
         if self.mode == "lasso":
@@ -395,7 +448,10 @@ class CaptureOverlay(Gtk.Window):
         x, y = self.image_point(event.x, event.y)
         start_x, start_y = self.start_point
         moved = (x - start_x) ** 2 + (y - start_y) ** 2 >= (16 if self.mode == "text" else 64)
-        if self.mode == "lasso":
+        code = self.qr_at(start_x, start_y) if not moved else None
+        if code:
+            self.select_qr(code)
+        elif self.mode == "lasso":
             self.polygon.append((x, y))
             if len(self.polygon) >= 3:
                 xs, ys = zip(*self.polygon)
@@ -464,6 +520,11 @@ class CaptureOverlay(Gtk.Window):
         if event.keyval == Gdk.KEY_Escape:
             self.destroy()
             return True
+        focus = self.get_focus()
+        if focus is self.qr_preview:
+            return False
+        if focus in (self.open_qr_button, self.copy_qr_button) and event.keyval in (Gdk.KEY_Return, Gdk.KEY_space):
+            return False
         if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_z, Gdk.KEY_Z):
             self.undo()
             return True
@@ -473,6 +534,13 @@ class CaptureOverlay(Gtk.Window):
         modes = {Gdk.KEY_a: "smart", Gdk.KEY_t: "text", Gdk.KEY_r: "rectangle", Gdk.KEY_l: "lasso"}
         if event.keyval in modes:
             self.set_mode(modes[event.keyval])
+            return True
+        if (event.keyval == Gdk.KEY_q and self.mode == "smart" and self.qr_codes
+                and not event.state & Gdk.ModifierType.CONTROL_MASK):
+            index = self.qr_codes.index(self.selected_qr) if self.selected_qr in self.qr_codes else -1
+            self.before_drag = self.snapshot()
+            self.select_qr(self.qr_codes[(index + 1) % len(self.qr_codes)])
+            self.copy_qr_button.grab_focus()
             return True
         if self.mode in ("smart", "text") and self.words:
             if event.keyval in (Gdk.KEY_Left, Gdk.KEY_Up, Gdk.KEY_Right, Gdk.KEY_Down):
@@ -529,17 +597,30 @@ class CaptureOverlay(Gtk.Window):
 
     def snapshot(self):
         return (self.selected.copy(), self.rect, list(self.polygon) if self.polygon else None,
-                self.selection_text, self.character_range)
+                self.selection_text, self.character_range, self.selected_qr)
 
-    def commit(self, message):
+    def qr_at(self, x, y):
+        if self.mode == "smart":
+            return next((code for code in self.qr_codes
+                         if code.bounds[0] <= x <= code.bounds[2] and code.bounds[1] <= y <= code.bounds[3]), None)
+        return None
+
+    def select_qr(self, code):
+        self.selected.clear()
+        self.rect = code.bounds
+        self.polygon = self.character_range = self.keyboard_anchor = None
+        self.selection_text = code.text
+        self.commit("QR code selected. Review its contents or choose an action.", qr=code)
+
+    def commit(self, message, qr=None):
         bounds = self.rect or self.selected_bounds()
-        if not bounds or (not self.selected and (bounds[2] - bounds[0] < 8 or bounds[3] - bounds[1] < 8)):
+        if not bounds or (not qr and not self.selected and (bounds[2] - bounds[0] < 8 or bounds[3] - bounds[1] < 8)):
             self.status.set_text("Draw a larger selection.")
             return
         self.history.append(self.before_drag)
         self.history = self.history[-10:]
+        self.selected_qr = qr
         self.update_actions()
-        self.actions.show_all()
         self.status.set_text(message)
         self.surface.queue_draw()
 
@@ -548,20 +629,65 @@ class CaptureOverlay(Gtk.Window):
             return False
         self.words = words
         self.word_index = WordIndex(words)
-        self.status.set_text(f"{len(words)} words ready. Tap or sweep text; drag empty space for an image.")
+        if not (self.rect or self.selected):
+            self.status.set_text("Click a highlighted QR code or press Q."
+                                 if self.mode == "smart" and self.qr_codes else
+                                 f"{len(words)} words ready. Tap or sweep text; drag empty space for an image.")
         self.surface.queue_draw()
         return False
+
+    def set_qr_codes(self, codes):
+        if self.get_visible():
+            self.qr_codes = codes
+            if self.mode == "smart" and codes and not (self.rect or self.selected):
+                self.status.set_text("Click a highlighted QR code or press Q.")
+            self.position_toolbar()
+            self.surface.queue_draw()
+        return False
+
+    def position_toolbar(self):
+        self.transform()
+        width = self.toolbar.get_allocated_width()
+        height = self.toolbar.get_allocated_height()
+        right = self.surface.get_allocated_width() - width - 14
+        bottom = self.surface.get_allocated_height() - height - 14
+        boxes = [(self.offset_x + x0 * self.scale, self.offset_y + y0 * self.scale,
+                  self.offset_x + x1 * self.scale, self.offset_y + y1 * self.scale)
+                 for x0, y0, x1, y1 in (code.bounds for code in self.qr_codes)]
+        alignments = ((Gtk.Align.START, Gtk.Align.START, 14, 14), (Gtk.Align.END, Gtk.Align.START, right, 14),
+                      (Gtk.Align.START, Gtk.Align.END, 14, bottom), (Gtk.Align.END, Gtk.Align.END, right, bottom))
+        horizontal, vertical, _, _ = next((item for item in alignments if self.mode != "smart" or not any(
+            item[2] < x1 and item[2] + width > x0 and item[3] < y1 and item[3] + height > y0
+            for x0, y0, x1, y1 in boxes)), alignments[0])
+        self.toolbar.set_halign(horizontal)
+        self.toolbar.set_valign(vertical)
+        self.toolbar.set_margin_start(14 if horizontal == Gtk.Align.START else 0)
+        self.toolbar.set_margin_end(14 if horizontal == Gtk.Align.END else 0)
+        self.toolbar.set_margin_top(14 if vertical == Gtk.Align.START else 0)
+        self.toolbar.set_margin_bottom(14 if vertical == Gtk.Align.END else 0)
 
     def update_actions(self):
         for kind, button in self.action_buttons.items():
             button.set_sensitive(kind == "copy_image" or bool(self.selection_text.strip()))
+        qr = self.selected_qr
+        self.actions.set_visible(qr is None and bool(self.rect or self.selected))
+        self.qr_actions.set_visible(qr is not None)
+        if qr:
+            self.qr_preview.get_buffer().set_text(qr.text)
+            self.open_qr_button.set_visible(web_link(qr.text) is not None)
 
     def set_mode(self, mode):
         self.mode = mode
         self.focused_word = -1
         self.focused_character = 0
         self.keyboard_anchor = None
-        self.status.set_text({"smart": "Smart: tap/sweep words or drag an area.",
+        self.hover_qr = None
+        window = self.surface.get_window()
+        if window is not None:
+            window.set_cursor(None)
+        self.position_toolbar()
+        self.status.set_text({"smart": "Click a highlighted QR code or press Q." if self.qr_codes
+                              else "Smart: tap/sweep words or drag an area.",
                               "text": "Text: tap a character or drag across text.",
                               "rectangle": "Rectangle: drag around text or an image.",
                               "lasso": "Lasso: draw around text or an image."}[mode])
@@ -570,11 +696,11 @@ class CaptureOverlay(Gtk.Window):
     def undo(self):
         if not self.history:
             return
-        self.selected, self.rect, self.polygon, self.selection_text, self.character_range = self.history.pop()
+        (self.selected, self.rect, self.polygon, self.selection_text,
+         self.character_range, self.selected_qr) = self.history.pop()
         self.keyboard_anchor = None
         self.update_actions()
-        self.actions.set_visible(bool(self.rect or self.selected))
-        self.status.set_text("Previous selection restored." if self.actions.get_visible() else "Selection undone.")
+        self.status.set_text("Previous selection restored." if self.rect or self.selected else "Selection undone.")
         self.surface.queue_draw()
 
     def clear(self):
@@ -588,7 +714,9 @@ class CaptureOverlay(Gtk.Window):
         self.rect = None
         self.polygon = None
         self.selection_text = ""
+        self.selected_qr = None
         self.actions.hide()
+        self.qr_actions.hide()
         self.status.set_text("Selection cleared. Draw or tap again.")
         self.surface.queue_draw()
 
@@ -653,7 +781,16 @@ class CaptureOverlay(Gtk.Window):
 
     def execute(self, kind):
         try:
-            if kind == "copy_image":
+            if kind == "open_link":
+                url = web_link(self.selected_qr.text) if self.selected_qr else None
+                if url is None:
+                    raise ValueError("No web link found in this QR code.")
+                open_url(url)
+            elif kind == "copy_qr":
+                if self.selected_qr is None:
+                    raise ValueError("Select a QR code first.")
+                copy_data(self.selected_qr.text.encode("utf-8"), "text/plain;charset=utf-8")
+            elif kind == "copy_image":
                 copy_data(self.crop_png(), "image/png")
             else:
                 value = self.selection_text
@@ -937,6 +1074,21 @@ class WaylandHost:
                 self.overlays.append(CaptureOverlay(self, pixbuf, [], None))
                 crops = [(0, 0, pixbuf.get_width(), pixbuf.get_height())]
             overlays = tuple(self.overlays)
+
+            def recognize_qr():
+                try:
+                    codes = find_qr_codes(pixbuf)
+                except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+                    return
+                for overlay, (x, y, width, height) in zip(overlays, crops):
+                    local = []
+                    for code in codes:
+                        left, top, right, bottom = code.bounds
+                        if x <= (left + right) / 2 < x + width and y <= (top + bottom) / 2 < y + height:
+                            local.append(QrCode(code.text, (max(0, left - x), max(0, top - y),
+                                                            min(width, right - x), min(height, bottom - y))))
+                    GLib.idle_add(overlay.set_qr_codes, local)
+
             def recognize_screen():
                 try:
                     words = recognize_words(str(path))
@@ -951,6 +1103,7 @@ class WaylandHost:
                              and y <= word.y + word.height / 2 < y + height]
                     GLib.idle_add(overlay.set_words, local)
 
+            threading.Thread(target=recognize_qr, daemon=True).start()
             threading.Thread(target=recognize_screen, daemon=True).start()
         except (RuntimeError, GLib.Error, OSError) as exc:
             if owned and path is not None:

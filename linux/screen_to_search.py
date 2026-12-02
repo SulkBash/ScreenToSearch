@@ -81,7 +81,7 @@ def install_desktop():
     app_dir.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parent
     for name in ("screen_to_search.py", "wayland_app.py", "desktop_backends.py",
-                 "word_selection.py", "v6_ocr.py"):
+                 "word_selection.py", "v6_ocr.py", "qr_codes.py"):
         if (source / name).resolve() != (app_dir / name).resolve():
             shutil.copy2(source / name, app_dir / name)
     from v6_ocr import model_dir
@@ -226,6 +226,10 @@ def open_text(kind, text, settings):
     else:
         url = ("https://translate.google.com/?sl=auto&tl="
                + quote(settings["translation_language"]) + "&text=" + quote(text) + "&op=translate")
+    open_url(url)
+
+
+def open_url(url):
     if not webbrowser.open(url):
         raise RuntimeError("Could not open a web browser.")
 
@@ -236,6 +240,11 @@ def check_dependencies():
     print("Display:", "Wayland" if os.environ.get("WAYLAND_DISPLAY") else "X11")
     print("Full-screen capture tools:", ", ".join(name for name, _ in available_fullscreen_commands()) or "none")
     print("OCR: PP-OCRv6" if ready else "OCR: missing rapidocr, onnxruntime, or v6 models")
+    try:
+        from zxingcpp import ImageView  # noqa: F401
+        print("QR recognition: ZXing-C++")
+    except ImportError:
+        print("QR recognition: install zxing-cpp>=3.0.0")
     try:
         print("Clipboard:", clipboard_command()[0])
     except RuntimeError:

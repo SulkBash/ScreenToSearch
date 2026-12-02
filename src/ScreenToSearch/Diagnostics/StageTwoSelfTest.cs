@@ -323,6 +323,8 @@ internal static class StageTwoSelfTest
                 throw new InvalidOperationException("Lasso mask or OCR background failed.");
             results["lassoMask"] = new { lassoBounds, outsideTransparent, outsideWhite, insideBlue };
             results["cloudRequests"] = 0;
+            VerifySmartQrSelection();
+            results["smartQrSelection"] = true;
             results["passed"] = true;
         }
         catch (Exception ex)
@@ -333,6 +335,86 @@ internal static class StageTwoSelfTest
         await File.WriteAllTextAsync(reportPath, JsonSerializer.Serialize(results,
             new JsonSerializerOptions { WriteIndented = true }));
         return results["passed"] is true ? 0 : 1;
+    }
+
+    private static void VerifySmartQrSelection()
+    {
+        const string link = "https://example.com/scan?source=screen%20capture#read";
+        const string text = "  Scan these words  ";
+        var linkCenter = new Point(207, 102);
+        using var frame = new Bitmap(960, 440);
+        using (var graphics = Graphics.FromImage(frame))
+        {
+            graphics.Clear(Color.WhiteSmoke);
+            DrawCode(graphics, link, new Rectangle(130, 25, 155, 155), inverted: false);
+            DrawCode(graphics, text, new Rectangle(585, 140, 105, 105), inverted: true, rotate: true);
+            DrawCode(graphics, link, new Rectangle(155, 290, 82, 82), inverted: false);
+        }
+
+        using var stream = new MemoryStream();
+        frame.Save(stream, ImageFormat.Png);
+        var png = stream.ToArray();
+        var codes = Task.Run(() => ScreenQrScanner.FindCodes(png, CancellationToken.None)).GetAwaiter().GetResult();
+        if (codes.Length != 3 || codes[0].Text != link || codes[1].Text != text || codes[2].Text != link
+            || !codes[0].Bounds.Contains(linkCenter) || !codes[1].Bounds.Contains(637, 192)
+            || !codes[2].Bounds.Contains(196, 331))
+            throw new InvalidOperationException("Screen QR detection did not locate all three codes. Found: "
+                + string.Join(", ", codes.Select(code => $"'{code.Text}' at {code.Bounds}")));
+        if (SelectionActions.GetWebLink(link)?.AbsoluteUri != link || SelectionActions.GetWebLink(text) is not null
+            || SelectionActions.GetWebLink("file:///C:/test.txt") is not null
+            || SelectionActions.GetWebLink("mailto:test@example.com") is not null)
+            throw new InvalidOperationException("QR web link validation failed.");
+
+        var frameBounds = new Rectangle(Point.Empty, frame.Size);
+        var monitor = new MonitorInfo("test", frameBounds, true, 96, 96, 0);
+        using var surface = new CaptureSurface(new MonitorFrame(monitor, png, TimeSpan.Zero), new AppSettings());
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic;
+        var type = typeof(CaptureSurface);
+        type.GetField("_qrTargets", flags)!.SetValue(surface, codes);
+        var toolbar = (System.Windows.Forms.Control)type.GetField("_toolbar", flags)!.GetValue(surface)!;
+        var setMode = type.GetMethod("SetMode", flags)!;
+        setMode.Invoke(surface, [SelectionMode.Smart]);
+        if (codes.Any(code => code.Bounds.IntersectsWith(toolbar.Bounds)))
+            throw new InvalidOperationException("The toolbar covered a highlighted QR code.");
+        var preview = (System.Windows.Forms.TextBox)type.GetField("_qrPreview", flags)!.GetValue(surface)!;
+        using (var rendered = new Bitmap(frame.Width, frame.Height))
+        using (var graphics = Graphics.FromImage(rendered))
+        {
+            type.GetMethod("OnPaint", flags)!.Invoke(surface,
+                [new System.Windows.Forms.PaintEventArgs(graphics, frameBounds)]);
+            var inside = new Point(codes[0].Bounds.Left + 5, codes[0].Bounds.Top + 5);
+            if (rendered.GetPixel(inside.X, inside.Y).R < 225 || rendered.GetPixel(80, 250).R > 180)
+                throw new InvalidOperationException("Smart mode did not keep the QR code bright against the overlay.");
+        }
+
+        var tap = new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1,
+            linkCenter.X, linkCenter.Y, 0);
+        type.GetMethod("OnMouseDown", flags)!.Invoke(surface, [tap]);
+        type.GetMethod("OnMouseUp", flags)!.Invoke(surface, [tap]);
+        if (preview.Text != link)
+            throw new InvalidOperationException("Tapping a highlighted QR code did not show its contents.");
+
+        type.GetMethod("OnKeyDown", flags)!.Invoke(surface, [new System.Windows.Forms.KeyEventArgs(System.Windows.Forms.Keys.Q)]);
+        if (preview.Text != text)
+            throw new InvalidOperationException("The QR keyboard shortcut did not select the next code.");
+        type.GetMethod("Undo", flags)!.Invoke(surface, null);
+        if (preview.Text != link)
+            throw new InvalidOperationException("Undo did not restore the previous QR selection.");
+        setMode.Invoke(surface, [SelectionMode.Text]);
+        if (type.GetMethod("FindQrAt", flags)!.Invoke(surface, [linkCenter]) is not null)
+            throw new InvalidOperationException("A QR target intercepted a click outside Smart mode.");
+
+        static void DrawCode(Graphics graphics, string content, Rectangle area, bool inverted, bool rotate = false)
+        {
+            var code = new ZXing.QrCode.QRCodeWriter().encode(content, ZXing.BarcodeFormat.QR_CODE,
+                area.Width, area.Height);
+            graphics.FillRectangle(inverted ? Brushes.Black : Brushes.White, area);
+            for (var y = 0; y < code.Height; y++)
+                for (var x = 0; x < code.Width; x++)
+                    if (rotate ? code[y, code.Width - 1 - x] : code[x, y])
+                        graphics.FillRectangle(inverted ? Brushes.White : Brushes.Black, area.X + x, area.Y + y, 1, 1);
+        }
     }
 
     private static string RangeText(IReadOnlyList<OcrHit> hits, OcrTextRange range) =>
