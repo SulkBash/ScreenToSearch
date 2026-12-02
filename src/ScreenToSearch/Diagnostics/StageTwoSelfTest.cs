@@ -341,6 +341,7 @@ internal static class StageTwoSelfTest
     {
         const string link = "https://example.com/scan?source=screen%20capture#read";
         const string text = "  Scan these words  ";
+        const string denseLink = "https://example.com/competitions/registration?source=desktop-screenshot";
         var linkCenter = new Point(207, 102);
         using var frame = new Bitmap(960, 440);
         using (var graphics = Graphics.FromImage(frame))
@@ -349,16 +350,17 @@ internal static class StageTwoSelfTest
             DrawCode(graphics, link, new Rectangle(130, 25, 155, 155), inverted: false);
             DrawCode(graphics, text, new Rectangle(585, 140, 105, 105), inverted: true, rotate: true);
             DrawCode(graphics, link, new Rectangle(155, 290, 82, 82), inverted: false);
+            DrawCode(graphics, denseLink, new Rectangle(675, 307, 108, 108), inverted: false, dense: true);
         }
 
         using var stream = new MemoryStream();
         frame.Save(stream, ImageFormat.Png);
         var png = stream.ToArray();
         var codes = Task.Run(() => ScreenQrScanner.FindCodes(png, CancellationToken.None)).GetAwaiter().GetResult();
-        if (codes.Length != 3 || codes[0].Text != link || codes[1].Text != text || codes[2].Text != link
+        if (codes.Length != 4 || codes[0].Text != link || codes[1].Text != text || codes[2].Text != link
             || !codes[0].Bounds.Contains(linkCenter) || !codes[1].Bounds.Contains(637, 192)
-            || !codes[2].Bounds.Contains(196, 331))
-            throw new InvalidOperationException("Screen QR detection did not locate all three codes. Found: "
+            || !codes[2].Bounds.Contains(196, 331) || codes[3].Text != denseLink || !codes[3].Bounds.Contains(729, 361))
+            throw new InvalidOperationException("Screen QR detection missed or misplaced a code. Found: "
                 + string.Join(", ", codes.Select(code => $"'{code.Text}' at {code.Bounds}")));
         if (SelectionActions.GetWebLink(link)?.AbsoluteUri != link || SelectionActions.GetWebLink(text) is not null
             || SelectionActions.GetWebLink("file:///C:/test.txt") is not null
@@ -383,8 +385,11 @@ internal static class StageTwoSelfTest
         {
             type.GetMethod("OnPaint", flags)!.Invoke(surface,
                 [new System.Windows.Forms.PaintEventArgs(graphics, frameBounds)]);
-            var inside = new Point(codes[0].Bounds.Left + 5, codes[0].Bounds.Top + 5);
-            if (rendered.GetPixel(inside.X, inside.Y).R < 225 || rendered.GetPixel(80, 250).R > 180)
+            var interior = Rectangle.Inflate(codes[0].Bounds, -6, -6);
+            var hasBrightPixel = Enumerable.Range(interior.Top, interior.Height).Any(y =>
+                Enumerable.Range(interior.Left, interior.Width).Any(x =>
+                    frame.GetPixel(x, y).R > 225 && rendered.GetPixel(x, y).R > 225));
+            if (!hasBrightPixel || rendered.GetPixel(80, 250).R > 180)
                 throw new InvalidOperationException("Smart mode did not keep the QR code bright against the overlay.");
         }
 
@@ -405,15 +410,36 @@ internal static class StageTwoSelfTest
         if (type.GetMethod("FindQrAt", flags)!.Invoke(surface, [linkCenter]) is not null)
             throw new InvalidOperationException("A QR target intercepted a click outside Smart mode.");
 
-        static void DrawCode(Graphics graphics, string content, Rectangle area, bool inverted, bool rotate = false)
+        static void DrawCode(Graphics graphics, string content, Rectangle area, bool inverted, bool rotate = false,
+            bool dense = false)
         {
-            var code = new ZXing.QrCode.QRCodeWriter().encode(content, ZXing.BarcodeFormat.QR_CODE,
-                area.Width, area.Height);
-            graphics.FillRectangle(inverted ? Brushes.Black : Brushes.White, area);
-            for (var y = 0; y < code.Height; y++)
-                for (var x = 0; x < code.Width; x++)
-                    if (rotate ? code[y, code.Width - 1 - x] : code[x, y])
-                        graphics.FillRectangle(inverted ? Brushes.White : Brushes.Black, area.X + x, area.Y + y, 1, 1);
+            using var creator = new ZXingCpp.BarcodeCreator(ZXingCpp.BarcodeFormat.QRCode);
+            // A version 8 symbol scaled to 93 pixels has less than two pixels per module.
+            if (dense) creator.Options = "Version=8,EcLevel=H";
+            using var code = creator.From(content);
+            using var options = new ZXingCpp.WriterOptions { Scale = dense ? 4 : 1, Rotate = rotate ? 90 : 0 };
+            using var raster = code.ToImage(options);
+            var pixels = raster.ToArray();
+            var light = dense ? Color.FromArgb(150, 150, 150) : Color.White;
+            var dark = dense ? Color.FromArgb(20, 20, 20) : Color.Black;
+            using var symbol = new Bitmap(raster.Width, raster.Height);
+            for (var y = 0; y < symbol.Height; y++)
+                for (var x = 0; x < symbol.Width; x++)
+                    symbol.SetPixel(x, y, (pixels[y * raster.Width + x] == 0) != inverted ? dark : light);
+
+            using var background = new SolidBrush(inverted ? dark : light);
+            graphics.FillRectangle(background, area);
+            var scale = dense ? (double)area.Width / symbol.Width : Math.Max(1, area.Width / symbol.Width);
+            var width = (int)Math.Round(symbol.Width * scale);
+            var height = (int)Math.Round(symbol.Height * scale);
+            var target = new Rectangle(area.X + (area.Width - width) / 2, area.Y + (area.Height - height) / 2,
+                width, height);
+            var state = graphics.Save();
+            graphics.InterpolationMode = dense ? System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear
+                : System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+            graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+            graphics.DrawImage(symbol, target);
+            graphics.Restore(state);
         }
     }
 

@@ -25,11 +25,11 @@ NuGet dependencies used by the app:
   SkiaSharp 3.119.1 and native assets — MIT
   System.Numerics.Tensors 9.0.0 — MIT
 
-The Windows QR scanner uses ZXing.Net 0.16.11, a port of ZXing, under
-Apache License 2.0 (see APACHE-2.0-LICENSE.txt).
-  https://github.com/micjahn/ZXing.Net
-The GTK QR scanner uses ZXing-C++ under Apache License 2.0.
+The Windows and GTK QR scanners use ZXing-C++ under Apache License 2.0
+(see APACHE-2.0-LICENSE.txt). Windows uses the ZXingCpp 0.5.4 .NET binding.
   https://github.com/zxing-cpp/zxing-cpp
+The Windows binding incorporates the libzint barcode writer under BSD-3-Clause.
+  https://github.com/zint/zint
 
 RapidOcrNet's upstream notice:
   Based on source code originally developed in the RapidOCR project (Apache-2.0).
@@ -42,8 +42,34 @@ RapidOcrNet's upstream notice:
   Models are from PaddleOCR (Apache-2.0).
     https://github.com/PaddlePaddle/PaddleOCR
 
-The corresponding package license texts follow. They were copied from the
-NuGet packages at the versions listed above.
+The corresponding dependency license texts follow.
+
+
+===== libzint =====
+Copyright (C) 2009-2026 Robin Stuart <rstuart114@gmail.com>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the project nor the names of its contributors may be
+   used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ===== Clipper2 2.0.0 =====
