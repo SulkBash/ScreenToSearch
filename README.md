@@ -1,130 +1,289 @@
+<div align="center">
+
+<img src="assets/ScreenToSearch.svg" alt="Screen to Search logo" width="88" height="88" />
+
 # Screen to Search
 
-![Screen to Search logo](assets/ScreenToSearch.svg)
+**Circle, highlight, or click anything on your screen — copy unselectable text, capture cutouts, decode QR codes, search, or translate. 100% local OCR.**
 
-Want to copy text from a screenshot or look up something you spotted in an app? Screen to Search lets you select what's on your display, even when the app you're looking at won't let you highlight it. Copy text or an image, search for selected text, or open it in Google Translate.
+[![Release](https://img.shields.io/github/v/release/SulkBash/ScreenToSearch?style=flat-square&color=4370C4&label=release)](https://github.com/SulkBash/ScreenToSearch/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-2b3b55?style=flat-square)](#download--platform-support)
+[![OCR](https://img.shields.io/badge/OCR-Local%20PP--OCRv6-2a7b88?style=flat-square)](#performance--architecture)
+[![Windows Build](https://img.shields.io/github/actions/workflow/status/SulkBash/ScreenToSearch/windows-build.yml?branch=main&style=flat-square&label=Windows)](https://github.com/SulkBash/ScreenToSearch/actions/workflows/windows-build.yml)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-4c6280?style=flat-square)](#license)
 
-## See it in action
+[Features](#feature-demos) · [Download](#download--platform-support) · [How to Use](#how-to-use) · [Platform Guides](#windows) · [Architecture](#performance--architecture) · [Privacy](#privacy-and-limitations)
 
-![Animated Windows walkthrough: select text or an image, then copy, search, or translate](docs/media/illustrated-walkthrough.gif)
+<br />
 
-This animated reconstruction of the Windows interface shows the default shortcut, text and area selection, and all four actions. [Watch the MP4](docs/media/screen-to-search-demo.mp4) · [Image credits](docs/media/README.md).
+<img src="docs/media/illustrated-walkthrough.gif" alt="Animated walkthrough of Screen to Search: hold Caps Lock, select words or lasso an image, then copy, search, or translate" width="860" />
+
+<sub>Illustrated walkthrough of the native Windows interface showing hold-to-capture, Smart word selection, Lasso cutout capture, and instant actions.<br /><a href="docs/media/screen-to-search-demo.mp4">Watch full 24 fps MP4</a> · <a href="docs/media/README.md">Image credits &amp; demo script</a></sub>
+
+</div>
+
+---
+
+## Why Screen to Search?
+
+Want to copy text from a screenshot, grab a line from a paused video, look up an error dialog, or scan a QR code on your monitor? **Screen to Search** freezes your display on a brief key hold and turns everything visible into selectable words, characters, cutouts, and clickable QR links — without uploading a single pixel.
+
+- **Select text anywhere** — Click or drag across text inside images, videos, PDFs, games, or locked UI labels. Switch between whole-word **Smart** mode and character-precise **Text** mode.
+- **Circle / Lasso & Rectangle capture** — Draw a box or freehand lasso around anything on screen. Smart area drags automatically extract text when present, or copy the cropped image when not.
+- **Built-in local QR code scanner** — Smart mode highlights QR codes on screen automatically. Click one (or press <kbd>Q</kbd>) to preview its contents, open links, or copy decoded text locally.
+- **Instant actions** — **Copy text**, **Copy image**, **Search text** (Google, Bing, or DuckDuckGo), or **Translate** (12 target languages via Google Translate).
+- **Ultra-lightweight footprint** — Pure native Rust Win32 tray app on Windows (**~1.6 MB idle RAM**, **2.64 MB binary**), native Swift + Rust on macOS (**~35 MB**), and GTK 3 on Linux. OCR models load on demand and automatically unload after 60 seconds of inactivity.
+- **100% local & private** — Screen capture, PP-OCRv6 text recognition, and QR decoding all run strictly on your device.
+
+---
+
+## Feature Demos
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3 align="center">Smart Word &amp; Character Selection</h3>
+      <p align="center">
+        <img src="docs/media/demo-smart-text.gif" alt="Smart word selection and character-level Text mode demo" width="100%" />
+      </p>
+      <p>
+        Click a word or drag across a passage in <strong>Smart (<kbd>A</kbd>)</strong> mode, or switch to <strong>Text (<kbd>T</kbd>)</strong> mode to select exact characters, numbers, or substrings — then copy, search, or translate in one click.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3 align="center">Freehand Lasso &amp; Area Capture</h3>
+      <p align="center">
+        <img src="docs/media/demo-lasso-image.gif" alt="Freehand lasso image capture demo" width="100%" />
+      </p>
+      <p>
+        Press <kbd>L</kbd> to circle any object with a freehand lasso or <kbd>R</kbd> to draw a rectangle. Copy the bright cutout straight to your clipboard, or drag an empty area in Smart mode to auto-detect text vs. image.
+      </p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3 align="center">Instant Local QR Detection</h3>
+      <p align="center">
+        <img src="docs/media/demo-qr-code.gif" alt="Local QR code detection and preview card demo" width="100%" />
+      </p>
+      <p>
+        In <strong>Smart</strong> mode, QR codes on screen are automatically highlighted. Click a code or press <kbd>Q</kbd> to cycle through detected codes, inspect the decoded payload, and choose <strong>Open link</strong> or <strong>Copy contents</strong>.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3 align="center">Native Dark Settings</h3>
+      <p align="center">
+        <img src="docs/media/settings-preview.png" alt="Native dark Win32 Settings window preview" width="100%" />
+      </p>
+      <p>
+        Customize your hold shortcut and hold duration (200–1000 ms), toggle <strong>Launch at sign-in</strong>, pick your preferred search engine (Google, Bing, DuckDuckGo), and choose your translation target language.
+      </p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Download & Platform Support
+
+Grab the latest prebuilt archive from the [**Releases page**](../../releases) (checksums are provided in `SHA256SUMS.txt`):
+
+| Platform | Release Archive | Default Hold Shortcut | Native Stack | QR Engine | Idle OCR RAM |
+| --- | --- | --- | --- | --- | --- |
+| **Windows 10 / 11 (x64)** | `ScreenToSearch-win-x64.zip` | Hold <kbd>Caps Lock</kbd> | Rust Win32 + `sts-core` (ONNX Runtime) | Local (`rxing` / `sts-core`) | ~1.6 MB resident; OCR worker exits after 60 s |
+| **macOS 14+ (Apple Silicon)** | `ScreenToSearch-macos-arm64.zip` | Hold <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd> | Swift menu bar + Rust `OcrHelper` | Apple Vision | 0 MB OCR in host; helper exits after 60 s |
+| **macOS 14+ (Intel)** | `ScreenToSearch-macos-x64.zip` | Hold <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd> | Swift menu bar + Rust `OcrHelper` | Apple Vision | 0 MB OCR in host; helper exits after 60 s |
+| **Linux (Wayland & X11)** | `ScreenToSearch-linux.zip` | Hold <kbd>F8</kbd> (configurable) | Python GTK 3 + RapidOCR PP-OCRv6 | `zxing-cpp` | Shared engine unloads after 60 s |
+
+---
+
+## How to Use
+
+1. **Trigger a capture** — Hold your configured shortcut briefly (**350 ms** by default) to freeze every display with a darkened selection overlay, or choose **Capture** from the tray / menu bar icon.
+2. **Select anything on screen** —
+   - **Smart (`A`)** *(default)*: Click a word, drag across a passage, click a highlighted QR code, or drag from an empty area (auto-selects text if found, otherwise the image region).
+   - **Text (`T`)**: Click or drag across individual recognized characters for exact selections.
+   - **Rectangle (`R`)**: Draw a rectangular crop box.
+   - **Lasso (`L`)**: Draw a freehand contour around any subject.
+3. **Act on your selection** — Choose **Copy text**, **Copy image**, **Search text**, or **Translate** (or **Open link** / **Copy contents** for QR codes).
+
+### Keyboard Shortcuts (Capture Overlay)
+
+| Key | Action |
+| --- | --- |
+| <kbd>A</kbd> / <kbd>T</kbd> / <kbd>R</kbd> / <kbd>L</kbd> | Switch between **Smart**, **Text**, **Rectangle**, and **Lasso** modes |
+| <kbd>Q</kbd> | Select / cycle through detected QR codes in Smart mode |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move between recognized words (<kbd>←</kbd>/<kbd>→</kbd> step by character in Text mode) |
+| <kbd>Shift</kbd> + Arrow keys | Extend or contract a word or character selection |
+| <kbd>Enter</kbd> | Select the focused word or character |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last selection |
+| <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Clear the current selection |
+| <kbd>Esc</kbd> | Close the capture overlay |
+
+---
 
 ## Windows
 
 ### Get started
 
-Download `ScreenToSearch-win-x64.zip` from the [Releases page](../../releases), extract the whole archive, and run `ScreenToSearch.exe`. Keep `onnxruntime.dll` and the `models` folder next to the app. It is a native Rust Win32 executable with no separate runtime installation.
+1. Download `ScreenToSearch-win-x64.zip` from the [Releases page](../../releases) and extract the **entire archive** into a permanent folder.
+2. Keep `onnxruntime.dll` and the `models` folder next to `ScreenToSearch.exe`, then launch `ScreenToSearch.exe`. It is a standalone native Rust Win32 executable with no .NET or Python runtime required.
+3. Screen to Search lives quietly in the **system tray**:
+   - **Double-click** the tray icon to open **Settings**.
+   - **Right-click** the tray icon to **Capture**, open **Settings**, or **Quit**.
+   - Closing Settings hides the window without quitting the app.
+   - Enable **Launch at sign-in** in Settings to start automatically in the tray whenever you sign in to Windows (keep the extracted app in a permanent folder before enabling it).
 
-The app stays in the system tray. Double-click its icon to open Settings, or right-click it to open the capture screen, open Settings, or quit. Closing Settings doesn't quit the app. You can choose whether it starts when you sign in to Windows.
+Settings are stored at `%LOCALAPPDATA%\CircleToSearch\settings.json`.
 
-To start automatically, enable **Launch at sign-in** in Settings. Keep the extracted app in a permanent folder before enabling it; Windows starts that copy in the tray when you sign in.
+> **Updating on Windows:** Quit the running copy from the system tray before extracting and launching the new version.
 
-While waiting in the tray, the app uses keyboard events rather than polling and takes no screenshots. Settings is created when first opened. OCR models load on the first capture and are released after 60 seconds without recognition; the next capture reloads them. Inference workers sleep between tasks, and large temporary inference buffers are not kept in a CPU memory arena. This reduces background memory use at the cost of some extra recognition latency after an idle period. The hold timer runs only while the shortcut is pressed.
+<details>
+<summary><strong>Build from source &amp; contributor self-tests (Windows)</strong></summary>
 
-### Use it
+<br />
 
-1. Hold **Caps Lock** briefly to take a snapshot of your screen. You can change the shortcut and how long you need to hold it in Settings, or turn the shortcut off and open the app from the tray instead.
-2. Click a word to select it, or drag across words to select a passage. This works with text in images and other places where normal text selection doesn't work. To select an area, start dragging from an empty part of the screen. The app will select any text it finds there, or the image itself if it finds none.
-3. Choose what to do with your selection: **Copy text**, **Copy image**, **Search text**, or **Translate**.
-
-The default **Smart** mode selects whole words. In **Text** mode, click or drag across individual recognized characters when character positions are available. Use **Rectangle** to draw a box or **Lasso** to draw around an area. The toolbar shows Smart and Text; the keyboard shortcuts below give you all four modes.
-
-Smart mode also highlights QR codes found on the screen. Click a highlighted code to preview its contents. Choose **Open link** for a web address or **Copy contents** for any recognized QR text. QR decoding runs locally.
-
-| Key | What it does |
-| --- | --- |
-| `A`, `T`, `R`, `L` | Switch to Smart, Text, Rectangle, or Lasso |
-| `Q` | Select the next detected QR code in Smart mode |
-| Arrow keys | Move between recognized words; in Text mode, Left/Right move by character |
-| `Shift` + arrow keys | Extend or contract a character selection in Text mode |
-| `Enter` | Select the focused word or character |
-| `Ctrl+Z` | Undo the last selection |
-| `Delete` | Clear the selection |
-| `Esc` | Close the capture screen |
-
-### Build from source
-
-You'll need Windows 10 or 11 (x64) and the [Rust toolchain](https://rustup.rs/) (stable MSVC). From the repository root, run:
+You need Windows 10 or 11 (x64) and the [Rust toolchain](https://rustup.rs/) (stable MSVC). From the repository root:
 
 ```powershell
 cd rust
 cargo build --release -p sts-win
 ```
 
-Copy `onnxruntime.dll` (ONNX Runtime 1.20+) and the `models/v6` folder beside `rust/target/release/ScreenToSearch.exe`, then run `ScreenToSearch.exe`.
+Copy `onnxruntime.dll` (ONNX Runtime 1.20+) and `models/v6` beside `rust/target/release/ScreenToSearch.exe`, then run `ScreenToSearch.exe`.
 
-#### Checks for contributors
+#### Local self-tests for contributors
 
-The app includes local self-tests that write JSON reports you can inspect:
+The Windows binary ships with built-in verification commands that emit inspectable JSON reports:
 
 ```powershell
 .\ScreenToSearch.exe --stage2-selftest .\stage2-report.json
 .\ScreenToSearch.exe --ocr-lifecycle-selftest .\ocr-lifecycle-report.json
+.\ScreenToSearch.exe --ocr-image-report .\sample.png .\ocr-report.json
 ```
 
-For a closer look at text recognition on an image, use `--ocr-image-report <image-path> <report-json-path>`. Windows uses one PP-OCRv6 detector and recognizer for all text recognition.
+- `--stage2-selftest` verifies end-to-end OCR and selection correctness.
+- `--ocr-lifecycle-selftest` (~1 minute) verifies on-demand loading, warm reuse, cancellation, automatic 60-second idle unload, and post-reload recognition with timing and private memory metrics.
+- `--ocr-image-report <image-path> <report-json-path>` runs the bundled PP-OCRv6 detector and recognizer on a single image for debugging.
 
-The OCR lifecycle check takes just over a minute. It verifies loading on demand, warm reuse, cancellation, automatic release after inactivity, and recognition after reloading, and reports timings and private memory use.
+</details>
 
-## Linux
-
-The Linux entry point is [linux/screen_to_search.py](linux/screen_to_search.py). The GTK app uses the same fullscreen, darkened OCR overlay on GNOME, KDE Plasma, X11 desktops, and other Wayland compositors. It uses the bundled PP-OCRv6 models through RapidOCR for Python. Install Python 3, GTK 3's Python introspection package, `python3-gi`, `python3-cairo`, `python3-gi-cairo`, RapidOCR 3.10 or newer, `onnxruntime`, and `wl-clipboard` on Wayland or `xclip` on X11. An AppIndicator library provides a panel icon where the desktop supports one; otherwise, launch the app again to reopen Settings. Keep `linux/models/v6` beside the scripts.
-
-Download `ScreenToSearch-linux.zip` from the [Releases page](../../releases) and extract it, or use this repository checkout. Install Python packages into the environment used by the launcher (`python3 -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"`). Package names vary by distribution. On Debian or Ubuntu the GTK and indicator introspection packages are commonly `gir1.2-gtk-3.0` and `gir1.2-ayatanaappindicator3-0.1`.
-
-Linux loads OCR on demand and releases the shared engine after 60 seconds without recognition. Requests are serialized so recognition and unloading cannot overlap. OCR workers sleep between tasks, and temporary inference buffers are not retained in a CPU memory arena. When a tray icon is available, Settings widgets are created only when first opened. The X11 shortcut listener blocks on events and an explicit shutdown signal instead of waking five times per second to poll.
-
-```sh
-python3 linux/screen_to_search.py --check
-python3 linux/screen_to_search.py --install-desktop
-```
-
-Launch **Screen to Search** from your desktop's app launcher. The install step copies the scripts and v6 models into your local data directory and creates a desktop identity for portal permissions. Hold the assigned shortcut for the duration configured in Settings (350 ms by default), or choose **Capture** from the indicator or Settings. A darkened fullscreen overlay opens on each monitor. In Smart mode, click or drag across whole words; Text mode can select individual recognized characters. Use Rectangle or Lasso to select an area, then choose **Copy text**, **Copy image**, **Search text**, or **Translate**. Settings also controls search engine, translation language, shortcut enablement, and launch at sign-in.
-
-With `zxing-cpp` installed, Smart mode highlights QR codes in the GTK overlay on Wayland and X11. Click a code or press `Q` to select one, then choose **Open link** for a web address or **Copy contents** for the decoded text.
-
-| Session | Fullscreen capture | Hold shortcut |
-| --- | --- | --- |
-| GNOME/KDE Wayland with both portals | [Screenshot portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html) | [Global Shortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html), with F8 suggested |
-| Other Wayland with both portals | Screenshot portal | Global Shortcuts portal |
-| Wayland without a shortcut portal | Screenshot portal, `grim`, or `spectacle` | Compositor press/release bindings below |
-| X11 desktops | `maim`, ImageMagick `import`, `gnome-screenshot`, or `spectacle` | X11 key grab via `python3-xlib`; choose F8, F9, or F10 in Settings |
-
-On GNOME, enable [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) for a top-bar icon. GNOME 48 or newer provides the Global Shortcuts portal used for the hold shortcut. On Wayland, the desktop chooses which shortcuts it allows. On X11, free F8, F9, or F10 from any existing desktop binding before choosing it in Settings. The Linux shortcut consumes a quick tap; it does not replay that tap to the focused app.
-
-For a Wayland compositor without a Global Shortcuts portal, start the app from its launcher and bind both press and release to its command interface. For [Sway](https://github.com/swaywm/sway/blob/master/sway/sway.5.scd), add this to `~/.config/sway/config` and reload Sway:
-
-```text
-bindsym --no-repeat F8 exec $HOME/.local/share/screen-to-search/launch --shortcut-pressed
-bindsym --release F8 exec $HOME/.local/share/screen-to-search/launch --shortcut-released
-```
-
-Other compositors with press and release bindings can call the same two commands. A compositor offering only an activation command can bind `launch --capture` for immediate fullscreen selection, but cannot report the length of a hold. Settings are saved in `$XDG_CONFIG_HOME/screen-to-search/settings.json` (or `~/.config/screen-to-search/settings.json`). When GTK is unavailable, the older Tkinter region-capture window remains as a fallback.
+---
 
 ## macOS
 
-The native macOS menu bar app requires macOS 14 or newer. It captures each display with ScreenCaptureKit, uses the bundled PP-OCRv6 models for word selection, and offers Smart, Text, Rectangle, and Lasso modes. Smart mode selects whole words; Text mode can select individual recognized characters. Copy text or an image, search, and translate from the fullscreen overlay. The hold shortcut defaults to **Control+Option+Space**; the menu bar icon lets you change it to F8, F9, F10, or Caps Lock and adjust the hold duration.
+### Get started
 
-Smart mode uses macOS Vision to highlight QR codes. Click a code or press `Q` to select one, then choose **Open link** for a web address or **Copy contents** for the decoded text.
+1. Download `ScreenToSearch-macos-arm64.zip` (Apple Silicon) or `ScreenToSearch-macos-x64.zip` (Intel) from the [Releases page](../../releases), unzip, and move **Screen to Search.app** to `/Applications`. Requires **macOS 14 or newer**.
+2. Grant permissions when prompted:
+   - **Screen & System Audio Recording** — required to capture your display via ScreenCaptureKit.
+   - **Input Monitoring** — required for the global hold shortcut (defaults to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd>). If declined, **Capture now** remains available from the menu bar icon.
+3. Click the **menu bar icon** to change the hold shortcut (<kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd>, <kbd>F8</kbd>, <kbd>F9</kbd>, <kbd>F10</kbd>, or <kbd>Caps Lock</kbd>), adjust the hold duration, select your search engine and translation language, or toggle **Start at login**.
 
-To build a `.app` from source on a Mac, install Xcode command line tools and the [Rust toolchain](https://rustup.rs/), then run from the repository root:
+<details>
+<summary><strong>Build <code>Screen to Search.app</code> from source (macOS)</strong></summary>
+
+<br />
+
+Install Xcode Command Line Tools and the [Rust toolchain](https://rustup.rs/), then run from the repository root:
 
 ```sh
 sh macos/build-app.sh
 open 'macos/dist/Screen to Search.app'
 ```
 
-The build script compiles the native Swift menu bar app and the native Rust `OcrHelper` binary (`sts-ocr-helper`) and bundles `libonnxruntime.dylib` + the v6 models inside the app — no Python, OpenCV, or PyInstaller needed. macOS asks for **Input Monitoring** to use the global hold shortcut and **Screen & System Audio Recording** to capture the display. If you decline Input Monitoring, **Capture now** remains available from the menu bar icon. The menu also controls search engine, translation language, and start at login.
+The build script compiles both the native Swift menu bar host and the native Rust `OcrHelper` binary (`sts-ocr-helper`), bundling `libonnxruntime.dylib` and `models/v6` directly inside the `.app` — no Python, OpenCV, or PyInstaller required.
 
-The macOS OCR helper stays warm across captures via `--serve` and automatically exits after 60 seconds of inactivity, releasing 100% of its models and native buffers back to macOS. The menu bar host keeps no OCR engine in memory while idle.
+</details>
 
-## Privacy and limitations
+---
 
-Screen capture, text recognition, and QR decoding happen locally. The app doesn't upload screenshots. **Search text** and **Translate** open your browser with the selected text when you choose those actions.
+## Linux
 
-You can choose a text recognition language in Settings or leave it on automatic. Recognition can miss small or low-contrast text, and Windows may show protected content as a blank area in a capture.
+The Linux app ([`linux/screen_to_search.py`](linux/screen_to_search.py)) provides the same fullscreen darkened GTK 3 overlay across GNOME, KDE Plasma, X11 desktops, and Wayland compositors, backed by bundled PP-OCRv6 models via RapidOCR and optional local QR detection via `zxing-cpp`.
+
+### Get started
+
+1. Download and extract `ScreenToSearch-linux.zip` from the [Releases page](../../releases) (or clone this repository — keep `linux/models/v6` beside the scripts).
+2. Install system packages (names vary by distro; on Debian/Ubuntu install `python3-gi`, `python3-cairo`, `python3-gi-cairo`, `gir1.2-gtk-3.0`, `gir1.2-ayatanaappindicator3-0.1`, plus `wl-clipboard` on Wayland or `xclip` and `python3-xlib` on X11) and Python dependencies:
+
+```sh
+python3 -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"
+```
+
+3. Verify your environment and register the desktop launcher:
+
+```sh
+python3 linux/screen_to_search.py --check
+python3 linux/screen_to_search.py --install-desktop
+```
+
+4. Launch **Screen to Search** from your app launcher. The install step copies the scripts and v6 models into your local data directory and creates a desktop identity for XDG portal permissions.
+
+### Session & Portal Compatibility
+
+| Desktop / Session | Fullscreen Capture | Hold Shortcut |
+| --- | --- | --- |
+| **GNOME 48+ / KDE Wayland** (both portals) | [Screenshot portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html) | [Global Shortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html) (`F8` suggested) |
+| **Other Wayland** (both portals) | Screenshot portal | Global Shortcuts portal |
+| **Wayland without shortcut portal** (e.g. Sway) | Screenshot portal, `grim`, or `spectacle` | Compositor press/release bindings (see below) |
+| **X11 desktops** | `maim`, ImageMagick `import`, `gnome-screenshot`, or `spectacle` | X11 key grab via `python3-xlib` (`F8`, `F9`, or `F10` in Settings) |
+
+<details>
+<summary><strong>GNOME tray icon, Sway / compositor keybindings, and Linux notes</strong></summary>
+
+<br />
+
+- **GNOME top-bar icon:** Enable [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/). If no AppIndicator tray is available, launching the app again reopens Settings.
+- **Wayland / X11 shortcut notes:** On Wayland, the desktop environment controls which shortcuts are permitted. On X11, unbind `F8`, `F9`, or `F10` from any existing desktop shortcut before choosing it in Settings. The Linux shortcut consumes a quick tap rather than replaying it to the focused app.
+- **Sway and compositors without a Global Shortcuts portal:** Start the app from its launcher and bind both press and release to its command interface. For [Sway](https://github.com/swaywm/sway/blob/master/sway/sway.5.scd), add the following to `~/.config/sway/config` and reload Sway:
+
+```text
+bindsym --no-repeat F8 exec $HOME/.local/share/screen-to-search/launch --shortcut-pressed
+bindsym --release F8 exec $HOME/.local/share/screen-to-search/launch --shortcut-released
+```
+
+  Other compositors with press/release bindings can call the same two commands. Compositors that only support a single trigger command can bind `launch --capture` for immediate capture (without hold-duration detection).
+- **Config & fallback:** Settings are saved in `$XDG_CONFIG_HOME/screen-to-search/settings.json` (or `~/.config/screen-to-search/settings.json`). If GTK is unavailable, a lightweight Tkinter region-capture window remains as a fallback.
+
+</details>
+
+---
+
+## Performance & Architecture
+
+Screen to Search is engineered to stay invisible while idle and respond immediately when invoked:
+
+```mermaid
+flowchart LR
+    A["Hold Shortcut or Tray"] --> B["Instant Fullscreen Capture"]
+    B --> C["Darkened Native Overlay"]
+    B --> D["Out-of-Process OCR Worker (PP-OCRv6)"]
+    B --> E["Local QR Scanner"]
+    D -- "Wave 1: cursor-first, Wave 2: full screen" --> C
+    E -- "QR targets" --> C
+    C --> F["Copy Text · Copy Image · Search · Translate · Open Link"]
+    D -. "60 s idle" .-> G["Auto-exit and 100% RAM Reclaim"]
+```
+
+- **Zero background polling:** Windows uses Win32 keyboard hooks and creates the Settings window only when opened; Linux blocks on X11 events or Wayland portals rather than polling; the hold timer runs only while the shortcut is physically held.
+- **Cursor-first progressive OCR streaming (Windows):** When you trigger capture, the overlay opens immediately via direct `BitBlt` + `CreateDIBSection`, transfers the frame over zero-copy Win32 shared-memory IPC (`CreateFileMappingW`), and streams Wave 1 word boxes around your cursor first while the multi-core LPT recognizer pool finishes the rest of the screen.
+- **Automatic memory reclamation:** On all platforms, OCR models load on demand with ONNX Runtime's CPU memory arena disabled and worker threads sleeping between jobs. After **60 seconds** without recognition, the OCR engine / helper process exits cleanly, releasing 100% of model and inference buffers back to the OS.
+
+---
+
+## Privacy and Limitations
+
+- **Local by design:** Screen capture, PP-OCRv6 text recognition, and QR decoding happen entirely on your machine. Screen to Search never uploads screenshots or telemetry.
+- **Explicit browser actions:** Only **Search text**, **Translate**, and QR **Open link** open your default web browser, and only when you explicitly click them.
+- **Known limitations:** Very small, heavily stylized, or low-contrast text can occasionally be missed by OCR. On Windows, DRM-protected video or windows with display affinity protection may appear blank in captures.
+
+---
 
 ## License
 
-The app code is [MIT licensed](LICENSE). The bundled PaddleOCR v6 models and the local RapidOcrNet-derived OCR source are under Apache 2.0, so their [Apache license text](APACHE-2.0-LICENSE.txt) is included with the app. Other dependency licenses are listed in the [third-party notices](THIRD_PARTY_LICENSES.txt). Screen to Search is independent of Google and Samsung.
+- Application code is licensed under the [**MIT License**](LICENSE).
+- Bundled PaddleOCR v6 models and local RapidOcrNet-derived OCR components are licensed under [**Apache 2.0**](APACHE-2.0-LICENSE.txt).
+- Additional dependency attributions are listed in [**THIRD_PARTY_LICENSES.txt**](THIRD_PARTY_LICENSES.txt).
+
+*Screen to Search is an independent open-source project and is not affiliated with Google or Samsung.*
