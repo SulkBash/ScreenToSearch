@@ -18,3 +18,4 @@ __pycache__/
 *.pyc
 macos/.build/
 macos/dist/
+rust/target/
