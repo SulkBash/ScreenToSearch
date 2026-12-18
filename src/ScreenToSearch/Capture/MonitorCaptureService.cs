@@ -86,34 +86,69 @@ internal sealed class MonitorFrame
 
 internal sealed class MonitorCaptureService
 {
+    private const uint Srccopy = 0x00CC0020;
+
     public IReadOnlyList<MonitorInfo> GetMonitors() => Screen.AllScreens.Select(CreateInfo).ToArray();
 
     public MonitorFrame Capture(MonitorInfo monitor)
     {
         var timer = Stopwatch.StartNew();
         var bounds = monitor.PixelBounds;
+        var (raw, width, height, stride) = CaptureRawRegion(bounds);
+        return new MonitorFrame(monitor, raw, width, height, stride, timer.Elapsed);
+    }
+
+    internal static (byte[] Bgra, int Width, int Height, int Stride) CaptureRawRegion(Rectangle bounds)
+    {
         var width = bounds.Width;
         var height = bounds.Height;
         var stride = width * 4;
         var raw = new byte[height * stride];
-        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
-        using (var graphics = Graphics.FromImage(bitmap))
-            graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+
+        var screenDc = GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero)
+            throw new InvalidOperationException("Could not acquire screen device context.");
+        var memDc = IntPtr.Zero;
+        var hBitmap = IntPtr.Zero;
+        var oldObj = IntPtr.Zero;
         try
         {
-            if (data.Stride == stride)
+            memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero)
+                throw new InvalidOperationException("Could not create compatible device context.");
+
+            var bmi = new BitmapInfo
             {
-                Marshal.Copy(data.Scan0, raw, 0, raw.Length);
-            }
-            else
-            {
-                for (var y = 0; y < height; y++)
-                    Marshal.Copy(data.Scan0 + y * data.Stride, raw, y * stride, stride);
-            }
+                Header = new BitmapInfoHeader
+                {
+                    Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
+                    Width = width,
+                    Height = -height, // negative = top-down 32bpp BGRA
+                    Planes = 1,
+                    BitCount = 32,
+                    Compression = 0 // BI_RGB
+                }
+            };
+
+            hBitmap = CreateDIBSection(memDc, ref bmi, 0, out var bits, IntPtr.Zero, 0);
+            if (hBitmap == IntPtr.Zero || bits == IntPtr.Zero)
+                throw new InvalidOperationException("Could not allocate capture DIB section.");
+
+            oldObj = SelectObject(memDc, hBitmap);
+            if (!BitBlt(memDc, 0, 0, width, height, screenDc, bounds.X, bounds.Y, Srccopy))
+                throw new InvalidOperationException($"Screen BitBlt failed ({Marshal.GetLastWin32Error()}).");
+
+            Marshal.Copy(bits, raw, 0, raw.Length);
         }
-        finally { bitmap.UnlockBits(data); }
-        return new MonitorFrame(monitor, raw, width, height, stride, timer.Elapsed);
+        finally
+        {
+            if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, oldObj);
+            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+            ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        return (raw, width, height, stride);
     }
 
     private static MonitorInfo CreateInfo(Screen screen)
@@ -138,6 +173,48 @@ internal sealed class MonitorCaptureService
         public readonly int X = x;
         public readonly int Y = y;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfoHeader
+    {
+        public uint Size;
+        public int Width;
+        public int Height;
+        public ushort Planes;
+        public ushort BitCount;
+        public uint Compression;
+        public uint SizeImage;
+        public int XPelsPerMeter;
+        public int YPelsPerMeter;
+        public uint ClrUsed;
+        public uint ClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfo
+    {
+        public BitmapInfoHeader Header;
+        public uint Colors;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern bool BitBlt(IntPtr dst, int x, int y, int width, int height,
+        IntPtr src, int srcX, int srcY, uint rop);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapInfo bmi, uint usage,
+        out IntPtr bits, IntPtr section, uint offset);
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromPoint(NativePoint point, uint flags);

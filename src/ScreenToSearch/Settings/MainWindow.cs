@@ -845,6 +845,9 @@ internal sealed class MainWindow : Form, IMessageFilter
 
     private sealed class DarkComboBox : ComboBox
     {
+        private const int WmPaint = 0x000F;
+        private bool _hover;
+
         public DarkComboBox()
         {
             DropDownStyle = ComboBoxStyle.DropDownList;
@@ -853,18 +856,74 @@ internal sealed class MainWindow : Form, IMessageFilter
             BackColor = BgField;
             ForeColor = Ink;
             Font = new Font("Segoe UI", 10f);
-            ItemHeight = 28;
+            ItemHeight = 32;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
+        protected override void OnDropDown(EventArgs e) { Invalidate(); base.OnDropDown(e); }
+        protected override void OnDropDownClosed(EventArgs e) { Invalidate(); base.OnDropDownClosed(e); }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != WmPaint) return;
+
+            using var g = Graphics.FromHwnd(Handle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // Paint outer corners with card background so rounded edges sit cleanly on the card.
+            using (var cardBg = new SolidBrush(BgCard))
+                g.FillRectangle(cardBg, ClientRectangle);
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using var path = RoundedRect(rect, 9);
+            var fillColor = DroppedDown ? BgFieldHover : _hover ? BgFieldHover : BgField;
+            var borderColor = Focused ? Color.FromArgb(135, 174, 238)
+                : _hover || DroppedDown ? BorderHover : BorderField;
+            var borderWidth = Focused ? 1.5f : 1f;
+
+            using (var fill = new SolidBrush(fillColor))
+                g.FillPath(fill, path);
+            using (var border = new Pen(borderColor, borderWidth))
+                g.DrawPath(border, path);
+
+            // Subtle divider line before the chevron button area.
+            var sepX = Width - 35;
+            using (var sep = new Pen(Color.FromArgb(48, 59, 73), 1f))
+                g.DrawLine(sep, sepX, 8, sepX, Height - 8);
+
+            // Crisp vector chevron (flips upward while dropdown is open).
+            var cx = Width - 18f;
+            var cy = Height / 2f;
+            using (var chevron = new Pen(Color.FromArgb(168, 182, 201), 1.7f)
+                   { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                if (DroppedDown)
+                    g.DrawLines(chevron, [new PointF(cx - 4, cy + 2), new PointF(cx, cy - 2), new PointF(cx + 4, cy + 2)]);
+                else
+                    g.DrawLines(chevron, [new PointF(cx - 4, cy - 2), new PointF(cx, cy + 2), new PointF(cx + 4, cy - 2)]);
+            }
+
+            var label = SelectedItem?.ToString() ?? "";
+            var textRect = new Rectangle(12, 0, Math.Max(1, Width - 48), Height);
+            TextRenderer.DrawText(g, label, Font, textRect, Ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
 
         protected override void OnDrawItem(DrawItemEventArgs e)
         {
             if (e.Index < 0) return;
             var selected = (e.State & DrawItemState.Selected) != 0;
-            var bg = selected ? Color.FromArgb(49, 77, 114) : BgField;
+            var bg = selected ? Color.FromArgb(49, 77, 114) : Color.FromArgb(28, 36, 47);
             using var brush = new SolidBrush(bg);
             e.Graphics.FillRectangle(brush, e.Bounds);
             var text = Items[e.Index]?.ToString() ?? "";
-            TextRenderer.DrawText(e.Graphics, text, Font, Rectangle.Inflate(e.Bounds, -8, 0),
+            TextRenderer.DrawText(e.Graphics, text, Font, Rectangle.Inflate(e.Bounds, -10, 0),
                 Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
     }
