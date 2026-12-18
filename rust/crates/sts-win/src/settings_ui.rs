@@ -9,23 +9,23 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FW_NORMAL, FW_SEMIBOLD, HALFTONE, HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_STRING, MF_UNCHECKED,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP,
+    GetWindowLongPtrW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MF_CHECKED,
+    MF_STRING, MF_UNCHECKED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP,
 };
 
 use crate::hooks;
@@ -231,8 +231,7 @@ impl SettingsState {
             if let Some((logo_bmp, lw, lh)) = self.logo_dib {
                 let ldc = CreateCompatibleDC(Some(mem));
                 let ol = SelectObject(ldc, logo_bmp.into());
-                let _ = windows::Win32::Graphics::Gdi::SetStretchBltMode(mem, HALFTONE);
-                let _ = StretchBlt(mem, 285, 76, 32, 32, Some(ldc), 0, 0, lw, lh, SRCCOPY);
+                let _ = BitBlt(mem, 285, 76, lw, lh, Some(ldc), 0, 0, SRCCOPY);
                 SelectObject(ldc, ol);
                 let _ = DeleteDC(ldc);
             }
@@ -455,6 +454,12 @@ pub fn create_settings_window(host_hwnd: HWND, settings: AppSettings) -> HWND {
             let _ = DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(20), &dark as *const _ as *const _, 4);
             let rounded: i32 = 2;
             let _ = DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33), &rounded as *const _ as *const _, 4);
+            if let Ok(hmod) = GetModuleHandleW(None) {
+                if let Ok(hicon) = LoadIconW(Some(hmod.into()), PCWSTR(1 as *const u16)) {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon.0 as isize)));
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon.0 as isize)));
+                }
+            }
         }
     }
     hwnd
@@ -482,10 +487,12 @@ fn register_class() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         let class_w = to_wide(SETTINGS_CLASS);
+        let hmod = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(settings_wnd_proc),
-            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hInstance: hmod.into(),
+            hIcon: LoadIconW(Some(hmod.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_w.as_ptr()),
             ..Default::default()
@@ -678,7 +685,8 @@ fn make_font(height: i32, weight: i32) -> HFONT {
 
 fn decode_logo_dib() -> Option<(HBITMAP, i32, i32)> {
     let dyn_img = image::load_from_memory(LOGO_PNG).ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let resized = dyn_img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {

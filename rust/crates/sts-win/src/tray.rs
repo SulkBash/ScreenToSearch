@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, MF_SEPARATOR, MF_STRING,
     MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT,
-    WM_LBUTTONDBLCLK, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -147,6 +147,7 @@ impl HostState {
                 self.hwnd,
                 None,
             );
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
 
             match cmd.0 as u32 {
@@ -284,7 +285,7 @@ fn notify_first_instance() {
         if let Ok(h) = unsafe {
             CreateFileW(
                 PCWSTR(pipe_w.as_ptr()),
-                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                FILE_GENERIC_WRITE.0,
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
