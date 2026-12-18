@@ -1,7 +1,8 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/sts-core",
+    "crates/sts-ocr-helper",
     "crates/sts-win",
 ]
 

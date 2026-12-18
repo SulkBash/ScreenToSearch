@@ -93,7 +93,7 @@ def install_desktop():
     icon = app_dir / "icon.svg"
     icon_source = source / "icon.svg"
     if not icon_source.exists():
-        icon_source = source.parent / "src" / "ScreenToSearch" / "Assets" / "ScreenToSearch.svg"
+        icon_source = source.parent / "assets" / "ScreenToSearch.svg"
     if icon_source.resolve() != icon.resolve():
         shutil.copy2(icon_source, icon)
     launcher = app_dir / "launch"

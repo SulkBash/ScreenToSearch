@@ -12,9 +12,8 @@ Model attribution and provenance:
   PaddleOCR: https://github.com/PaddlePaddle/PaddleOCR
   RapidOCR model notice: https://rapidai.github.io/RapidOCRDocs/main/en/model_licenses/
 
-The local OCR source in src/RapidOcrNetV6 is adapted from RapidOcrNet 4.2.0
+The Rust OCR pipeline in rust/crates/sts-core/src/ocr is adapted from RapidOcrNet 4.2.0
 under Apache-2.0; https://github.com/BobLd/RapidOcrNet
-Its upstream license and notice are preserved in that source directory.
 The Linux app uses RapidOCR for Python under Apache-2.0:
   https://github.com/RapidAI/RapidOCR
 

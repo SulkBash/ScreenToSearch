@@ -13,7 +13,7 @@ def model_dir():
         return Path(override)
     here = Path(__file__).resolve().parent
     installed = here / "models" / "v6"
-    source = here.parent / "src" / "ScreenToSearch" / "models" / "v6"
+    source = here.parent / "models" / "v6"
     return installed if installed.is_dir() else source
 
 

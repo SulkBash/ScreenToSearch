@@ -1,32 +1,62 @@
-"""Exercise the packaged macOS OCR helper and its bundled v6 models."""
+"""Exercise the packaged native Rust macOS OCR helper (one-shot and --serve)."""
 
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
-import tempfile
-
-import cv2
-import numpy as np
 
 
 repo = Path(__file__).resolve().parents[2]
 resources = repo / "macos" / "dist" / "Screen to Search.app" / "Contents" / "Resources"
 helper = resources / "OcrHelper" / "OcrHelper"
 assert helper.is_file(), f"Missing packaged OCR helper: {helper}"
-image = np.full((180, 800, 3), 255, dtype=np.uint8)
-cv2.putText(image, "CIRCLE IMAGE TEXT", (28, 105), cv2.FONT_HERSHEY_SIMPLEX,
-            1.7, (0, 0, 0), 3, cv2.LINE_AA)
-with tempfile.TemporaryDirectory() as directory:
-    path = Path(directory) / "smoke.png"
-    assert cv2.imwrite(str(path), image)
-    env = os.environ.copy()
-    env["SCREEN_TO_SEARCH_MODEL_DIR"] = str(resources / "models" / "v6")
-    result = subprocess.run([str(helper), str(path)], capture_output=True, text=True,
-                            env=env, check=True, timeout=90)
+dylib = resources / "OcrHelper" / "libonnxruntime.dylib"
+assert dylib.is_file(), f"Missing bundled ONNX Runtime dylib: {dylib}"
+
+sample = repo / "docs" / "media" / "wikipedia-reference.png"
+assert sample.is_file(), f"Missing reference test image: {sample}"
+
+env = os.environ.copy()
+env["SCREEN_TO_SEARCH_MODEL_DIR"] = str(resources / "models" / "v6")
+
+# 1. One-shot mode
+result = subprocess.run(
+    [str(helper), str(sample)],
+    capture_output=True,
+    text=True,
+    env=env,
+    check=True,
+    timeout=90,
+)
 words = json.loads(result.stdout)
-assert "CIRCLE" in " ".join(word["text"] for word in words).upper(), words
-circle = next(word for word in words if word["text"].upper() == "CIRCLE")
-assert "".join(char["text"] for char in circle["characters"]).upper() == "CIRCLE", circle
-print("Packaged macOS OCR helper recognized:", " ".join(word["text"] for word in words))
+joined = " ".join(word["text"] for word in words)
+assert "Pillars" in joined and "Creation" in joined and "Hubble" in joined, joined[:300]
+pillars = next(word for word in words if word["text"] == "Pillars")
+assert "".join(char["text"] for char in pillars["characters"]) == "Pillars", pillars
+assert isinstance(pillars["line"], list) and len(pillars["line"]) == 3, pillars
+
+# 2. Persistent --serve mode
+proc = subprocess.Popen(
+    [str(helper), "--serve"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env=env,
+)
+try:
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(f"{sample}\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    payload = json.loads(line)
+    assert "error" not in payload, payload
+    served_words = payload["words"]
+    assert len(served_words) == len(words), (len(served_words), len(words))
+    proc.stdin.close()
+    proc.wait(timeout=15)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+
+print(f"Packaged native Rust macOS OCR helper recognized {len(words)} words (one-shot + --serve OK)")

@@ -833,6 +833,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sts-ocr-helper"
+version = "0.8.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sts-core",
+]
+
+[[package]]
 name = "sts-win"
 version = "0.8.0"
 dependencies = [

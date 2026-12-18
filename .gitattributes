@@ -1,7 +1,8 @@
 * text=auto
-*.cs text eol=lf
-*.csproj text eol=lf
-*.xaml text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.sh text eol=lf
+*.swift text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.py text eol=lf

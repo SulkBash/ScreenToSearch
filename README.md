@@ -1,6 +1,6 @@
 # Screen to Search
 
-![Screen to Search logo](src/ScreenToSearch/Assets/ScreenToSearch.svg)
+![Screen to Search logo](assets/ScreenToSearch.svg)
 
 Want to copy text from a screenshot or look up something you spotted in an app? Screen to Search lets you select what's on your display, even when the app you're looking at won't let you highlight it. Copy text or an image, search for selected text, or open it in Google Translate.
 
@@ -14,7 +14,7 @@ This animated reconstruction of the Windows interface shows the default shortcut
 
 ### Get started
 
-Download `ScreenToSearch-win-x64.zip` from the [Releases page](../../releases), extract the whole archive, and run `ScreenToSearch.exe`. Keep the `models` folder next to the app. The release includes the .NET runtime, so there is no separate runtime installation.
+Download `ScreenToSearch-win-x64.zip` from the [Releases page](../../releases), extract the whole archive, and run `ScreenToSearch.exe`. Keep `onnxruntime.dll` and the `models` folder next to the app. It is a native Rust Win32 executable with no separate runtime installation.
 
 The app stays in the system tray. Double-click its icon to open Settings, or right-click it to open the capture screen, open Settings, or quit. Closing Settings doesn't quit the app. You can choose whether it starts when you sign in to Windows.
 
@@ -45,38 +45,22 @@ Smart mode also highlights QR codes found on the screen. Click a highlighted cod
 
 ### Build from source
 
-You'll need Windows 10 or 11 (x64) and the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). From the repository root, run:
+You'll need Windows 10 or 11 (x64) and the [Rust toolchain](https://rustup.rs/) (stable MSVC). From the repository root, run:
 
 ```powershell
-dotnet restore "src/ScreenToSearch/ScreenToSearch.csproj"
-dotnet run --project "src/ScreenToSearch/ScreenToSearch.csproj"
+cd rust
+cargo build --release -p sts-win
 ```
 
-To build an executable folder:
-
-```powershell
-dotnet publish "src/ScreenToSearch/ScreenToSearch.csproj" -c Release --self-contained false -o publish
-.\publish\ScreenToSearch.exe
-```
-
-That build needs the .NET 10 Desktop Runtime. To build the compact, self-contained Windows release package instead, run:
-
-```powershell
-dotnet restore "src/ScreenToSearch/ScreenToSearch.csproj" -r win-x64
-dotnet publish "src/ScreenToSearch/ScreenToSearch.csproj" -c Release -r win-x64 --self-contained true --no-restore -o publish -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false
-Remove-Item publish/*.lib -ErrorAction SilentlyContinue
-```
-
-Keep the entire `publish` folder together, including `models`. For a GitHub release, zip the **contents** of `publish`; the folder itself is generated and shouldn't be committed. Quit any older copy of the app from the tray before running a different build.
+Copy `onnxruntime.dll` (ONNX Runtime 1.20+) and the `models/v6` folder beside `rust/target/release/ScreenToSearch.exe`, then run `ScreenToSearch.exe`.
 
 #### Checks for contributors
 
-The app includes a couple of local checks. After publishing it, run these commands from the repository root. Each one writes a JSON report you can inspect:
+The app includes local self-tests that write JSON reports you can inspect:
 
 ```powershell
-.\publish\ScreenToSearch.exe --stage2-selftest .\stage2-report.json
-.\publish\ScreenToSearch.exe --stage0-selftest .\stage0-report.json
-.\publish\ScreenToSearch.exe --ocr-lifecycle-selftest .\ocr-lifecycle-report.json
+.\ScreenToSearch.exe --stage2-selftest .\stage2-report.json
+.\ScreenToSearch.exe --ocr-lifecycle-selftest .\ocr-lifecycle-report.json
 ```
 
 For a closer look at text recognition on an image, use `--ocr-image-report <image-path> <report-json-path>`. Windows uses one PP-OCRv6 detector and recognizer for all text recognition.
@@ -124,17 +108,16 @@ The native macOS menu bar app requires macOS 14 or newer. It captures each displ
 
 Smart mode uses macOS Vision to highlight QR codes. Click a code or press `Q` to select one, then choose **Open link** for a web address or **Copy contents** for the decoded text.
 
-To build a `.app` from source on a Mac, install Xcode command line tools and Python 3, then run from the repository root:
+To build a `.app` from source on a Mac, install Xcode command line tools and the [Rust toolchain](https://rustup.rs/), then run from the repository root:
 
 ```sh
-python3 -m pip install "rapidocr>=3.10.0" onnxruntime pyinstaller
 sh macos/build-app.sh
 open 'macos/dist/Screen to Search.app'
 ```
 
-The build script bundles the Python OCR helper and v6 models inside the app. macOS asks for **Input Monitoring** to use the global hold shortcut and **Screen & System Audio Recording** to capture the display. If you decline Input Monitoring, **Capture now** remains available from the menu bar icon. The menu also controls search engine, translation language, and start at login.
+The build script compiles the native Swift menu bar app and the native Rust `OcrHelper` binary (`sts-ocr-helper`) and bundles `libonnxruntime.dylib` + the v6 models inside the app — no Python, OpenCV, or PyInstaller needed. macOS asks for **Input Monitoring** to use the global hold shortcut and **Screen & System Audio Recording** to capture the display. If you decline Input Monitoring, **Capture now** remains available from the menu bar icon. The menu also controls search engine, translation language, and start at login.
 
-The macOS OCR helper runs only for a recognition request and exits when finished, releasing its models and native buffers immediately. It uses the shared Linux/macOS OCR engine with sleeping inference workers and no retained CPU memory arena. The menu bar host keeps no OCR engine running while idle.
+The macOS OCR helper stays warm across captures via `--serve` and automatically exits after 60 seconds of inactivity, releasing 100% of its models and native buffers back to macOS. The menu bar host keeps no OCR engine in memory while idle.
 
 ## Privacy and limitations
 

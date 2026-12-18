@@ -32,7 +32,7 @@ use crate::hooks;
 use crate::win_util::{startup_is_enabled, startup_set_enabled, to_wide};
 
 const SETTINGS_CLASS: &str = "ScreenToSearchRustSettings";
-const LOGO_PNG: &[u8] = include_bytes!("../../../../src/ScreenToSearch/Assets/ScreenToSearch.png");
+const LOGO_PNG: &[u8] = include_bytes!("../../../../assets/ScreenToSearch.png");
 
 pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 40;
 pub const WM_APP_RECORDING_CHANGED: u32 = 0x8000 + 41;

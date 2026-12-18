@@ -29,7 +29,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path publish/models/v6 -Force | Out-Null
           Copy-Item rust/target/release/ScreenToSearch.exe publish/ScreenToSearch.exe
-          Copy-Item src/ScreenToSearch/models/v6/* publish/models/v6/
+          Copy-Item models/v6/* publish/models/v6/
           Copy-Item LICENSE, APACHE-2.0-LICENSE.txt, THIRD_PARTY_LICENSES.txt publish/
           Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/1.29.0" -OutFile ort.nupkg.zip
           Expand-Archive -Path ort.nupkg.zip -DestinationPath ort-pkg -Force
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Verify shared Linux and macOS OCR lifecycle
+      - name: Verify shared Linux OCR lifecycle
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
@@ -78,7 +78,7 @@ jobs:
           Compress-Archive -Path publish/* -DestinationPath ScreenToSearch-win-x64.zip
           New-Item -ItemType Directory -Path linux-package/linux/models -Force | Out-Null
           Copy-Item -Path linux/* -Destination linux-package/linux -Recurse
-          Copy-Item -Path src/ScreenToSearch/models/v6 -Destination linux-package/linux/models -Recurse
+          Copy-Item -Path models/v6 -Destination linux-package/linux/models -Recurse
           Copy-Item -Path README.md,LICENSE,APACHE-2.0-LICENSE.txt,THIRD_PARTY_LICENSES.txt -Destination linux-package
           Compress-Archive -Path linux-package/* -DestinationPath ScreenToSearch-linux.zip
       - uses: actions/upload-artifact@v4
@@ -99,20 +99,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          python-version: '3.12'
-      - name: Install PP-OCRv6 runtime
-        run: python -m pip install "rapidocr>=3.10.0" onnxruntime pyinstaller
-      - name: Recognize text with bundled models
-        run: python linux/tests/ocr_smoke.py
-      - name: Build macOS app
+          workspaces: rust -> target
+      - name: Build macOS app (Swift + Rust OcrHelper)
         run: sh macos/build-app.sh
       - name: Check app resources and overlay selection
         run: |
           macos/dist/'Screen to Search.app'/Contents/MacOS/ScreenToSearchMac --check
           macos/dist/'Screen to Search.app'/Contents/MacOS/ScreenToSearchMac --overlay-selftest
-          python macos/tests/smoke_ocr.py
+          python3 macos/tests/smoke_ocr.py
       - name: Package macOS app
         run: ditto -c -k --sequesterRsrc --keepParent macos/dist/'Screen to Search.app' ScreenToSearch-macos-${{ matrix.arch }}.zip
       - uses: actions/upload-artifact@v4

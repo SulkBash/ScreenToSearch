@@ -25,7 +25,7 @@ cd rust
 cargo build --release --workspace
 ```
 
-Place `onnxruntime.dll` (ONNX Runtime v1.20+) and `src/ScreenToSearch/models/v6/` (`models/v6/`) beside `target/release/ScreenToSearch.exe`, then launch `ScreenToSearch.exe`.
+Place `onnxruntime.dll` (ONNX Runtime v1.20+) and `models/v6/` beside `target/release/ScreenToSearch.exe`, then launch `ScreenToSearch.exe`.
 
 ## Self-Tests
 

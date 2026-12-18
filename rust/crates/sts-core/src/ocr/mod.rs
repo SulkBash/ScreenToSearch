@@ -105,19 +105,30 @@ pub struct OcrEngine {
 impl OcrEngine {
     pub fn init(models_dir: &Path, ort_dylib: Option<&Path>) -> Result<Self, String> {
         let env_res = ORT_ENV.get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            const LIB_NAME: &str = "onnxruntime.dll";
+            #[cfg(target_os = "macos")]
+            const LIB_NAME: &str = "libonnxruntime.dylib";
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            const LIB_NAME: &str = "libonnxruntime.so";
+
+            let env_dylib = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
+            let beside_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(LIB_NAME)));
+
             let builder = if let Some(dylib) = ort_dylib.filter(|p| p.is_file()) {
                 ort::init_from(dylib)
                     .map_err(|e| format!("Failed to load ONNX Runtime from {}: {e}", dylib.display()))?
-            } else if let Some(candidate) = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("onnxruntime.dll")))
-                .filter(|p| p.is_file())
-            {
-                ort::init_from(&candidate)
+            } else if let Some(dylib) = env_dylib.as_deref().filter(|p| p.is_file()) {
+                ort::init_from(dylib)
+                    .map_err(|e| format!("Failed to load ONNX Runtime from {}: {e}", dylib.display()))?
+            } else if let Some(candidate) = beside_exe.as_deref().filter(|p| p.is_file()) {
+                ort::init_from(candidate)
                     .map_err(|e| format!("Failed to load {}: {e}", candidate.display()))?
             } else {
-                ort::init_from("onnxruntime.dll")
-                    .map_err(|e| format!("Failed to load onnxruntime.dll: {e}"))?
+                ort::init_from(LIB_NAME)
+                    .map_err(|e| format!("Failed to load {LIB_NAME}: {e}"))?
             };
             builder.build().map_err(|e| format!("ORT env init: {e}"))
         });

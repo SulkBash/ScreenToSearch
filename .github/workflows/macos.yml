@@ -18,21 +18,18 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          python-version: '3.12'
-      - name: Install PP-OCRv6 runtime
-        run: python -m pip install "rapidocr>=3.10.0" onnxruntime pyinstaller
-      - name: Recognize text with bundled models
-        run: python linux/tests/ocr_smoke.py
-      - name: Build macOS app
+          workspaces: rust -> target
+      - name: Build macOS app (Swift + Rust OcrHelper)
         run: sh macos/build-app.sh
       - name: Check app resources
         run: macos/dist/'Screen to Search.app'/Contents/MacOS/ScreenToSearchMac --check
       - name: Exercise macOS overlay selection
         run: macos/dist/'Screen to Search.app'/Contents/MacOS/ScreenToSearchMac --overlay-selftest
-      - name: Recognize text with packaged macOS helper
-        run: python macos/tests/smoke_ocr.py
+      - name: Recognize text with packaged Rust macOS helper
+        run: python3 macos/tests/smoke_ocr.py
       - name: Package macOS app
         run: ditto -c -k --sequesterRsrc --keepParent macos/dist/'Screen to Search.app' ScreenToSearch-macos-${{ matrix.arch }}.zip
       - uses: actions/upload-artifact@v4
