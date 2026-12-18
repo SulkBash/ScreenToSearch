@@ -199,6 +199,7 @@ internal sealed class ResidentHost : Forms.ApplicationContext
                 surface.Dispose();
             }
             _surfaces.Clear();
+            ProcessMemory.TrimWorkingSet();
             if (_restoreSettingsAfterSurface && !_disposed) ShowSettings();
             _restoreSettingsAfterSurface = false;
         }
@@ -266,6 +267,7 @@ internal sealed class ResidentHost : Forms.ApplicationContext
             _hook.Dispose();
             _rawKeyboard?.Dispose();
             CloseSurfaces();
+            NeuralOcrService.Shutdown();
             _tray.Visible = false;
             _tray.ContextMenuStrip?.Dispose();
             _tray.Dispose();

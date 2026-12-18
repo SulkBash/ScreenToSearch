@@ -9,6 +9,12 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Headless out-of-process OCR worker: skip WinForms initialization completely for <30ms spawn.
+        if (args.Length >= 3 && args[0] == "--ocr-worker" && int.TryParse(args[2], out var parentPid))
+        {
+            return OcrWorkerHost.Run(args[1], parentPid);
+        }
+
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -70,7 +76,11 @@ internal static class Program
         syncContext.Post(async _ =>
         {
             try { exitCode = await work(); }
-            finally { context.ExitThread(); }
+            finally
+            {
+                NeuralOcrService.Shutdown();
+                context.ExitThread();
+            }
         }, null);
         Application.Run(context);
         return exitCode;

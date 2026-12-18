@@ -381,6 +381,10 @@ public sealed partial class RapidOcr : IDisposable
             }
         }
 
+        public void MapSingleToOriginal(ref SKPointI point) =>
+            MapPointToOriginal(ref point, _outerPadding, _letterboxTop,
+                _boundRatioW, _boundRatioH, _originWidth, _originHeight);
+
         public void Dispose()
         {
             _ownedLetterbox?.Dispose();
@@ -389,12 +393,35 @@ public sealed partial class RapidOcr : IDisposable
         }
     }
 
+    /// <summary>
+    /// Runs detection, then recognizes text boxes closest to <paramref name="focusPoint"/> first
+    /// and invokes <paramref name="onPartialBlocks"/> as soon as that priority wave completes,
+    /// before recognizing the rest of the page.
+    /// </summary>
+    public OcrResult DetectProgressive(SKBitmap originSrc, RapidOcrOptions options,
+        SKPointI? focusPoint, Action<TextBlock[]>? onPartialBlocks,
+        CancellationToken cancellationToken = default)
+    {
+        using var input = PrepareDetectorInput(originSrc, options, cancellationToken);
+        return DetectOnce(input,
+            options.BoxScoreThresh, options.BoxThresh, options.UnClipRatio,
+            options.ReturnWordBox, options.ReturnSingleCharBox, options.ReturnWordCharacters,
+            options.TextScore,
+            options.RecMaxDegreeOfParallelism,
+            progress: null,
+            cancellationToken,
+            focusPoint,
+            onPartialBlocks);
+    }
+
     private OcrResult DetectOnce(in DetectorInput input, float boxScoreThresh,
         float boxThresh, float unClipRatio,
         bool returnWordBox, bool returnSingleCharBox, bool returnWordCharacters, float textScore,
         int recMaxDegreeOfParallelism,
         IProgress<(int Completed, int Total)>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        SKPointI? focusPoint = null,
+        Action<TextBlock[]>? onPartialBlocks = null)
     {
         SKBitmap src = input.Bitmap;
 
@@ -426,111 +453,83 @@ public sealed partial class RapidOcr : IDisposable
             cropContexts = [];
         }
 
-        // The v6 detector and recognizer do not require an angle classifier.
-        Angle[] angles;
+        const int PriorityWaveSize = 8;
         TextLine[] textLines;
         try
         {
-            angles = Enumerable.Range(0, partImages.Length)
-                .Select(_ => new Angle { Index = -1, Score = 0F }).ToArray();
+            if (focusPoint is { } focus && onPartialBlocks is not null && partImages.Length > PriorityWaveSize + 2)
+            {
+                // Order boxes by distance to the user's cursor in original-image coordinates.
+                int total = partImages.Length;
+                var byDist = new int[total];
+                var distSq = new long[total];
+                for (int i = 0; i < total; i++)
+                {
+                    byDist[i] = i;
+                    var pts = textBoxes[i].BoxPoints;
+                    var center = new SKPointI(
+                        (pts[0].X + pts[1].X + pts[2].X + pts[3].X) / 4,
+                        (pts[0].Y + pts[1].Y + pts[2].Y + pts[3].Y) / 4);
+                    input.MapSingleToOriginal(ref center);
+                    long dx = center.X - focus.X;
+                    long dy = center.Y - focus.Y;
+                    distSq[i] = dx * dx + dy * dy;
+                }
+                Array.Sort(byDist, (a, b) => distSq[a].CompareTo(distSq[b]));
 
-            // step: crnnNet getTextLines
-            textLines = _textRecognizer.GetTextLines(partImages, recMaxDegreeOfParallelism, progress, cancellationToken);
+                // Wave 1: recognize the nearest lines around the cursor first and emit immediately.
+                var wave1Count = Math.Min(PriorityWaveSize, total);
+                var wave1Bitmaps = new SKBitmap[wave1Count];
+                for (int i = 0; i < wave1Count; i++) wave1Bitmaps[i] = partImages[byDist[i]];
+                var wave1Lines = _textRecognizer.GetTextLines(wave1Bitmaps, recMaxDegreeOfParallelism, null, cancellationToken);
+
+                var partialBlocks = new List<TextBlock>(wave1Count);
+                for (int i = 0; i < wave1Count; i++)
+                {
+                    int orig = byDist[i];
+                    var block = BuildTextBlock(textBoxes[orig], wave1Lines[i],
+                        returnWordBox ? cropContexts[orig] : default,
+                        returnWordBox, returnSingleCharBox, returnWordCharacters, in input, cloneBoxPoints: true);
+                    if (PassesTextFilter(block, textScore))
+                        partialBlocks.Add(block);
+                }
+                if (partialBlocks.Count > 0)
+                    onPartialBlocks(partialBlocks.ToArray());
+
+                // Wave 2: recognize the rest of the page.
+                int wave2Count = total - wave1Count;
+                var wave2Bitmaps = new SKBitmap[wave2Count];
+                for (int i = 0; i < wave2Count; i++) wave2Bitmaps[i] = partImages[byDist[wave1Count + i]];
+                var wave2Lines = _textRecognizer.GetTextLines(wave2Bitmaps, recMaxDegreeOfParallelism, null, cancellationToken);
+
+                textLines = new TextLine[total];
+                for (int i = 0; i < wave1Count; i++) textLines[byDist[i]] = wave1Lines[i];
+                for (int i = 0; i < wave2Count; i++) textLines[byDist[wave1Count + i]] = wave2Lines[i];
+            }
+            else
+            {
+                textLines = _textRecognizer.GetTextLines(partImages, recMaxDegreeOfParallelism, progress, cancellationToken);
+            }
         }
         finally
         {
-            // Cancellation unwinds through here as well. The crops are native Skia bitmaps, so
-            // leaking them on an abandoned page would be the one lasting cost of giving up.
             foreach (var bmp in partImages)
             {
                 bmp?.Dispose();
             }
         }
 
-        var textBlocks = new TextBlock[textLines.Length];
+        var filteredBlocks = new List<TextBlock>(textLines.Length);
         for (int i = 0; i < textLines.Length; ++i)
         {
-            var textBox = textBoxes[i];
-            var angle = angles[i];
-            var textLine = textLines[i];
-
-            WordBox[]? wordResults = null;
-            if (returnWordBox)
-            {
-                wordResults = CalRecBoxes.Build(
-                    textLine,
-                    cropContexts[i],
-                    cls180: angle.Index == 1,
-                    returnSingleCharBox: returnSingleCharBox,
-                    returnWordCharacters: returnWordCharacters);
-
-                if (wordResults is not null)
-                {
-                    // Map word polygons back to original space, same as BoxPoints below.
-                    for (int w = 0; w < wordResults.Length; w++)
-                    {
-                        input.MapToOriginal(wordResults[w].BoxPoints);
-                        if (wordResults[w].Characters is { } characters)
-                            foreach (var character in characters)
-                                input.MapToOriginal(character.BoxPoints);
-                    }
-                }
-            }
-
-            input.MapToOriginal(textBox.BoxPoints);
-
-            textBlocks[i] = new TextBlock
-            {
-                BoxPoints = textBox.BoxPoints,
-                BoxScore = textBox.Score,
-                AngleIndex = angle.Index,
-                AngleScore = angle.Score,
-                AngleTime = angle.Time,
-                Chars = textLine.Chars,
-                CharScores = textLine.CharScores,
-                WordResults = wordResults,
-                CrnnTime = textLine.Time,
-                BlockTime = angle.Time + textLine.Time,
-                Text = GetText(textLine.Chars)
-            };
+            var block = BuildTextBlock(textBoxes[i], textLines[i],
+                returnWordBox ? cropContexts[i] : default,
+                returnWordBox, returnSingleCharBox, returnWordCharacters, in input, cloneBoxPoints: false);
+            if (PassesTextFilter(block, textScore))
+                filteredBlocks.Add(block);
         }
 
-        // PP-OCR-style filtering: drop blocks with empty recognized text or
-        // average char score below `textScore`.
-        var filteredBlocks = new List<TextBlock>(textBlocks.Length);
-        foreach (var block in textBlocks)
-        {
-            if (block.Chars is null || block.Chars.Length == 0)
-            {
-                continue;
-            }
-
-            string text = block.Text;
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                continue;
-            }
-
-            if (textScore > 0 && block.CharScores is { Length: > 0 })
-            {
-                float sum = 0;
-                for (int s = 0; s < block.CharScores.Length; s++)
-                {
-                    sum += block.CharScores[s];
-                }
-
-                float avg = sum / block.CharScores.Length;
-                if (avg < textScore)
-                {
-                    continue;
-                }
-            }
-
-            filteredBlocks.Add(block);
-        }
-
-        textBlocks = filteredBlocks.ToArray();
-
+        var textBlocks = filteredBlocks.ToArray();
         var fullDetectTime = sw.ElapsedMilliseconds;
 
         var strRes = new StringBuilder();
@@ -546,6 +545,63 @@ public sealed partial class RapidOcr : IDisposable
             DetectTime = (float)fullDetectTime,
             StrRes = strRes.ToString()
         };
+    }
+
+    private static TextBlock BuildTextBlock(TextBox textBox, TextLine textLine, in CropContext cropContext,
+        bool returnWordBox, bool returnSingleCharBox, bool returnWordCharacters, in DetectorInput input, bool cloneBoxPoints)
+    {
+        WordBox[]? wordResults = null;
+        if (returnWordBox)
+        {
+            wordResults = CalRecBoxes.Build(
+                textLine,
+                cropContext,
+                cls180: false,
+                returnSingleCharBox: returnSingleCharBox,
+                returnWordCharacters: returnWordCharacters);
+
+            if (wordResults is not null)
+            {
+                for (int w = 0; w < wordResults.Length; w++)
+                {
+                    input.MapToOriginal(wordResults[w].BoxPoints);
+                    if (wordResults[w].Characters is { } characters)
+                        foreach (var character in characters)
+                            input.MapToOriginal(character.BoxPoints);
+                }
+            }
+        }
+
+        var boxPoints = cloneBoxPoints ? (SKPointI[])textBox.BoxPoints.Clone() : textBox.BoxPoints;
+        input.MapToOriginal(boxPoints);
+
+        return new TextBlock
+        {
+            BoxPoints = boxPoints,
+            BoxScore = textBox.Score,
+            AngleIndex = -1,
+            AngleScore = 0F,
+            AngleTime = 0F,
+            Chars = textLine.Chars,
+            CharScores = textLine.CharScores,
+            WordResults = wordResults,
+            CrnnTime = textLine.Time,
+            BlockTime = textLine.Time,
+            Text = GetText(textLine.Chars)
+        };
+    }
+
+    private static bool PassesTextFilter(TextBlock block, float textScore)
+    {
+        if (block.Chars is null || block.Chars.Length == 0) return false;
+        if (string.IsNullOrWhiteSpace(block.Text)) return false;
+        if (textScore > 0 && block.CharScores is { Length: > 0 })
+        {
+            float sum = 0;
+            for (int s = 0; s < block.CharScores.Length; s++) sum += block.CharScores[s];
+            if (sum / block.CharScores.Length < textScore) return false;
+        }
+        return true;
     }
 
     /// <summary>

@@ -20,8 +20,8 @@ public sealed class TextRecognizer : IDisposable
     private static readonly float[] NormValues = [1.0F / 127.5F, 1.0F / 127.5F, 1.0F / 127.5F];
     private static readonly float[] NormLut = OcrUtils.BuildNormLut(MeanValues, NormValues);
     private const int CrnnDstHeight = 48;
-    private const int RecBatchSize = 4;
-    private const float MaxBatchRatioSpread = 1.6f;
+    private const int RecBatchSize = 6;
+    private const float MaxBatchRatioSpread = 1.85f;
 
     private InferenceSession _crnnNet = null!;
     private string[] _keys = null!;

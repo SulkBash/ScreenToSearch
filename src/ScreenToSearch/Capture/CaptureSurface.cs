@@ -290,18 +290,20 @@ internal sealed class CaptureSurface : Form
     {
         base.OnShown(e);
         Activate();
+        var cursorLocal = PointToClient(Cursor.Position);
+        Point? focus = ClientRectangle.Contains(cursorLocal) ? cursorLocal : null;
         if (_frameRawBgra is { } raw)
         {
             _frameRawBgra = null;
             _ = ScanQrCodesRawAsync(raw, _frameWidth, _frameHeight, _frameStride);
-            _ = RecognizeFrameRawAsync(raw, _frameWidth, _frameHeight, _frameStride);
+            _ = RecognizeFrameRawAsync(raw, _frameWidth, _frameHeight, _frameStride, focus);
             return;
         }
         var image = _framePng;
         _framePng = null;
         if (image is null) return;
         _ = ScanQrCodesAsync(image);
-        _ = RecognizeFrameAsync(image);
+        _ = RecognizeFrameAsync(image, focus);
     }
 
     private async Task ScanQrCodesRawAsync(byte[] rawBgra, int width, int height, int stride)
@@ -345,11 +347,12 @@ internal sealed class CaptureSurface : Form
         }
     });
 
-    private async Task RecognizeFrameRawAsync(byte[] rawBgra, int width, int height, int stride)
+    private async Task RecognizeFrameRawAsync(byte[] rawBgra, int width, int height, int stride, Point? focus)
     {
         try
         {
-            var detailed = await _screenOcr.RecognizeRawAsync(rawBgra, width, height, stride, _captureCancellation.Token);
+            var detailed = await _screenOcr.RecognizeRawAsync(rawBgra, width, height, stride,
+                _captureCancellation.Token, focus, ApplyPartialFrameOcr);
             ApplyFrameOcr(detailed);
         }
         catch (OperationCanceledException) { }
@@ -359,11 +362,11 @@ internal sealed class CaptureSurface : Form
         }
     }
 
-    private async Task RecognizeFrameAsync(byte[] image)
+    private async Task RecognizeFrameAsync(byte[] image, Point? focus)
     {
         try
         {
-            var detailed = await _screenOcr.RecognizeAsync(image, _captureCancellation.Token);
+            var detailed = await _screenOcr.RecognizeAsync(image, _captureCancellation.Token, focus, ApplyPartialFrameOcr);
             ApplyFrameOcr(detailed);
         }
         catch (OperationCanceledException) { }
@@ -372,6 +375,15 @@ internal sealed class CaptureSurface : Form
             RunOnUi(() => SetStatus($"OCR unavailable: {ex.Message}"));
         }
     }
+
+    private void ApplyPartialFrameOcr(OcrDocument partial) => RunOnUi(() =>
+    {
+        if (_selection is not null || _dragging || partial.Lines.Count == 0) return;
+        _lines = partial.Lines;
+        RebuildTextTargets();
+        SetStatus($"{_hits.Count} nearby words ready… reading remaining text.");
+        Invalidate();
+    });
 
     private void ApplyFrameOcr(OcrDocument detailed) => RunOnUi(() =>
     {
