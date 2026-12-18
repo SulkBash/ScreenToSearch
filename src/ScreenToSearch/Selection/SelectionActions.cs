@@ -6,7 +6,7 @@ using System.Windows.Forms;
 namespace screen_to_search;
 
 internal enum SelectionActionKind { SearchText, Translate, CopyText, CopyImage, OpenLink, CopyQrContents }
-internal sealed record SelectionPayload(string Text, byte[] ImagePng);
+internal sealed record SelectionPayload(string Text, Func<Bitmap> CreateBitmap);
 internal sealed record SelectionActionResult(string Message, bool CloseSurface);
 
 internal interface ISelectionActionProvider
@@ -85,10 +85,8 @@ internal static class SelectionActions
         public SelectionActionKind Kind => SelectionActionKind.CopyImage;
         public SelectionActionResult Execute(SelectionPayload selection, AppSettings settings, Form owner)
         {
-            using var stream = new MemoryStream(selection.ImagePng);
-            using var decoded = new Bitmap(stream);
-            using var copy = new Bitmap(decoded);
-            Clipboard.SetImage(copy);
+            using var bitmap = selection.CreateBitmap();
+            Clipboard.SetImage(bitmap);
             return new SelectionActionResult("Image copied.", true);
         }
     }

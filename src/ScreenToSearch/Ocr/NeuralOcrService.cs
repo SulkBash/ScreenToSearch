@@ -1,4 +1,6 @@
 using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.ML.OnnxRuntime;
 using RapidOcrNet;
 using SkiaSharp;
 
@@ -32,6 +34,10 @@ internal sealed class NeuralOcrService
         finally { Gate.Release(); }
     }
 
+    internal static float LastDbNetMs { get; private set; }
+    internal static float LastDetectMs { get; private set; }
+    internal static int LastBlockCount { get; private set; }
+
     private static long _lastUse;
 
     public async Task<OcrDocument> RecognizeAsync(byte[] image, CancellationToken cancellationToken = default,
@@ -41,9 +47,15 @@ internal sealed class NeuralOcrService
         IdleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         try
         {
-            // Model initialization also belongs off the UI thread on a cold first use.
-            return await Task.Run(() => RecognizeCoreAsync(image, maxSide, includeCharacters, cancellationToken), cancellationToken)
-                .ConfigureAwait(false);
+            // Run initialization, decoding, and inference on one background thread (no nested Task.Run).
+            return await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var engine = GetEngine();
+                using var bitmap = SKBitmap.Decode(image)
+                    ?? throw new InvalidOperationException("The OCR image could not be decoded.");
+                return RecognizeBitmap(engine, bitmap, maxSide, includeCharacters, cancellationToken);
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -53,21 +65,54 @@ internal sealed class NeuralOcrService
         }
     }
 
-    private static async Task<OcrDocument> RecognizeCoreAsync(byte[] image, int maxSide, bool includeCharacters,
+    public async Task<OcrDocument> RecognizeRawAsync(byte[] bgraPixels, int width, int height, int stride,
+        CancellationToken cancellationToken = default, int maxSide = 0, bool includeCharacters = false)
+    {
+        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        IdleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var engine = GetEngine();
+                var handle = GCHandle.Alloc(bgraPixels, GCHandleType.Pinned);
+                try
+                {
+                    using var bitmap = new SKBitmap();
+                    var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+                    if (!bitmap.InstallPixels(info, handle.AddrOfPinnedObject(), stride))
+                        throw new InvalidOperationException("Could not wrap raw capture pixels for OCR.");
+                    return RecognizeBitmap(engine, bitmap, maxSide, includeCharacters, cancellationToken);
+                }
+                finally
+                {
+                    handle.Free();
+                }
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lastUse = Environment.TickCount64;
+            IdleTimer.Change(IdleTimeout, Timeout.InfiniteTimeSpan);
+            Gate.Release();
+        }
+    }
+
+    private static OcrDocument RecognizeBitmap(RapidOcr engine, SKBitmap bitmap, int maxSide, bool includeCharacters,
         CancellationToken cancellationToken)
     {
-        var engine = GetEngine();
-        using var bitmap = await Task.Run(() => SKBitmap.Decode(image), cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw new InvalidOperationException("The OCR image could not be decoded.");
         var options = RapidOcrOptions.PPOCRv6 with
         {
             ReturnWordBox = true,
-            ReturnWordCharacters = includeCharacters
+            ReturnWordCharacters = includeCharacters,
+            RecMaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 8)
         };
         if (maxSide > 0) options = options with { ImgResize = maxSide };
-        var result = await engine.DetectAsync(bitmap, options, null, cancellationToken)
-            .ConfigureAwait(false);
+        var result = engine.Detect(bitmap, options, null, cancellationToken);
+        LastDbNetMs = result.DbNetTime;
+        LastDetectMs = result.DetectTime;
+        LastBlockCount = result.TextBlocks.Length;
         var lines = new List<OcrLine>();
         foreach (var block in result.TextBlocks)
         {
@@ -177,13 +222,24 @@ internal sealed class NeuralOcrService
         };
         try
         {
-            using var options = RapidOcr.GetDefaultSessionOptions();
-            // Screenshots vary in size; don't retain the largest inference's scratch arena.
-            options.EnableCpuMemArena = false;
-            // This is an occasional desktop task: let workers sleep between inference runs.
-            options.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
-            options.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
-            engine.InitModels(set, options);
+            var cores = Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
+            using var detOptions = RapidOcr.GetDefaultSessionOptions(cores);
+            detOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            detOptions.InterOpNumThreads = 1;
+            // Avoid BFCArena power-of-two growth retaining gigabytes of scratch memory across varied capture sizes.
+            detOptions.EnableCpuMemArena = false;
+            detOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            detOptions.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
+
+            // Recognizer runs concurrent LPT-scheduled crops across physical cores with 1 intra-op thread per call.
+            using var recOptions = RapidOcr.GetDefaultSessionOptions(1);
+            recOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            recOptions.InterOpNumThreads = 1;
+            recOptions.EnableCpuMemArena = false;
+            recOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            recOptions.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
+
+            engine.InitModels(set, new RapidOcrSessionOptions { Det = detOptions, Rec = recOptions });
             return engine;
         }
         catch

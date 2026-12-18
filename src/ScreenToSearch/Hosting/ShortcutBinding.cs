@@ -39,7 +39,7 @@ internal readonly record struct ShortcutBinding(uint Key, ShortcutModifiers Modi
                 >= 0x70 and <= 0x87 => $"F{Key - 0x6F}",
                 >= 0x30 and <= 0x39 => ((char)Key).ToString(),
                 >= 0x41 and <= 0x5A => ((char)Key).ToString(),
-                _ => System.Windows.Input.KeyInterop.KeyFromVirtualKey((int)Key).ToString()
+                _ => ((System.Windows.Forms.Keys)Key).ToString()
             });
             return string.Join(" + ", parts);
         }

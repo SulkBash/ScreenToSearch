@@ -99,11 +99,11 @@ internal sealed class KeyboardHook : IDisposable
 
     private IntPtr Callback(int code, IntPtr message, IntPtr data)
     {
-        if (code >= 0)
+        if (code >= 0 && _shortcut.IsEnabled)
         {
-            var key = Marshal.PtrToStructure<KeyboardData>(data);
-            if (_shortcut.IsEnabled && key.VkCode == _shortcut.Key &&
-                (key.Flags & LlkhfInjected) == 0)
+            // Read KBDLLHOOKSTRUCT fields directly (VkCode at offset 0, Flags at offset 8) without boxing.
+            var vkCode = (uint)Marshal.ReadInt32(data, 0);
+            if (vkCode == _shortcut.Key && ((uint)Marshal.ReadInt32(data, 8) & LlkhfInjected) == 0)
             {
                 var id = message.ToInt32();
                 if (id is WmKeyDown or WmSysKeyDown)

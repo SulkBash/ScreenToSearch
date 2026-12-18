@@ -12,28 +12,18 @@ namespace RapidOcrNet;
 
 public sealed class TextDetector : IDisposable
 {
-    private const float DilateRadius = 1f;
-    private readonly SKPaint _dilatePaint;
-    private readonly SKImageFilter _dilateFilter;
-
     // PP-OCRv6 detector normalization.
     private static readonly float[] DefaultMeanValues = [127.5F, 127.5F, 127.5F];
     private static readonly float[] DefaultNormValues = [1.0F / 127.5F, 1.0F / 127.5F, 1.0F / 127.5F];
 
-    // Per-instance normalization, set at InitModel time.
-    private float[] _meanValues = DefaultMeanValues;
-    private float[] _normValues = DefaultNormValues;
+    // Per-instance normalization LUT, set at InitModel time.
+    private float[] _normLut = OcrUtils.BuildNormLut(DefaultMeanValues, DefaultNormValues);
 
-    private InferenceSession _dbNet;
-    private string _inputName;
+    private InferenceSession _dbNet = null!;
+    private string _inputName = "";
 
     public TextDetector()
     {
-        _dilateFilter = SKImageFilter.CreateDilate(DilateRadius, DilateRadius);
-        _dilatePaint = new SKPaint
-        {
-            ImageFilter = _dilateFilter
-        };
     }
 
     public void InitModel(string path, SessionOptions op)
@@ -64,7 +54,6 @@ public sealed class TextDetector : IDisposable
 
         InitModel(path, op);
 
-        _meanValues = mean;
         var norm = new float[3];
         for (int c = 0; c < 3; c++)
         {
@@ -76,7 +65,7 @@ public sealed class TextDetector : IDisposable
             norm[c] = 1.0F / std[c];
         }
 
-        _normValues = norm;
+        _normLut = OcrUtils.BuildNormLut(mean, norm);
     }
 
     public void InitModel(string path, int numThread)
@@ -96,35 +85,38 @@ public sealed class TextDetector : IDisposable
     public IReadOnlyList<TextBox>? GetTextBoxes(SKBitmap src, ScaleParam scale, float boxScoreThresh, float boxThresh,
         float unClipRatio, CancellationToken cancellationToken = default)
     {
-        Tensor<float> inputTensors;
-        using (var srcResize = src.Resize(new SKSizeI(scale.DstWidth, scale.DstHeight), OcrUtils.NetworkSampling))
-        {
-            /*
-#if DEBUG
-            using (var fs = new FileStream($"Detector_{Guid.NewGuid()}.png", FileMode.Create))
-            {
-                srcResize.Encode(fs, SKEncodedImageFormat.Png, 100);
-            }
-#endif
-            */
-
-            inputTensors = OcrUtils.SubtractMeanNormalize(srcResize, _meanValues, _normValues);
-        }
-
-        IReadOnlyCollection<NamedOnnxValue> inputs =
-        [
-            NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
-        ];
-
+        int dstW = scale.DstWidth;
+        int dstH = scale.DstHeight;
+        int totalFloats = 3 * dstH * dstW;
+        float[] tensorPool = ArrayPool<float>.Shared.Rent(totalFloats);
         try
         {
+            if (src.Width == dstW && src.Height == dstH)
+            {
+                OcrUtils.FillNormalizedPlanar(src, tensorPool.AsSpan(0, totalFloats), dstW, dstH * dstW, _normLut);
+            }
+            else
+            {
+                using var srcResize = src.Resize(new SKSizeI(dstW, dstH), OcrUtils.NetworkSampling);
+                OcrUtils.FillNormalizedPlanar(srcResize, tensorPool.AsSpan(0, totalFloats), dstW, dstH * dstW, _normLut);
+            }
+
+            var inputTensors = new DenseTensor<float>(tensorPool.AsMemory(0, totalFloats), [1, 3, dstH, dstW]);
+            IReadOnlyCollection<NamedOnnxValue> inputs =
+            [
+                NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
+            ];
+
             using var results = OrtRun.Run(_dbNet, inputs, cancellationToken);
-            return GetTextBoxes(results[0], scale.DstHeight, scale.DstWidth, scale, boxScoreThresh,
-                boxThresh, unClipRatio);
+            return GetTextBoxes(results[0], dstH, dstW, scale, boxScoreThresh, boxThresh, unClipRatio);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             System.Diagnostics.Debug.WriteLine(ex.Message + ex.StackTrace);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(tensorPool);
         }
 
         return null;
@@ -149,7 +141,7 @@ public sealed class TextDetector : IDisposable
             {
                 if (!c.isHole)
                 {
-                    result.Add(PContour.ApproxPolyDP(c.GetSpan(), 1).ToArray());
+                    result.Add(PContour.ApproxPolyDP(c.GetSpan(), 1));
                 }
             }
             return result.ToArray();
@@ -163,6 +155,55 @@ public sealed class TextDetector : IDisposable
         }
     }
 
+    /// <summary>
+    /// Exact 3x3 binary box dilation (radius 1) via two separable 1D passes (horizontal OR, then vertical OR).
+    /// Replaces allocating two full-frame Skia bitmaps + SKCanvas + SKImageFilter.CreateDilate.
+    /// </summary>
+    private static void DilateBinary3x3(ReadOnlySpan<byte> src, Span<byte> tmp, Span<byte> dst, int rows, int cols)
+    {
+        for (int y = 0; y < rows; y++)
+        {
+            int row = y * cols;
+            if (cols == 1)
+            {
+                tmp[row] = src[row];
+                continue;
+            }
+            tmp[row] = (byte)(src[row] | src[row + 1]);
+            for (int x = 1; x < cols - 1; x++)
+            {
+                tmp[row + x] = (byte)(src[row + x - 1] | src[row + x] | src[row + x + 1]);
+            }
+            tmp[row + cols - 1] = (byte)(src[row + cols - 2] | src[row + cols - 1]);
+        }
+
+        if (rows == 1)
+        {
+            tmp.Slice(0, cols).CopyTo(dst);
+            return;
+        }
+
+        for (int x = 0; x < cols; x++)
+        {
+            dst[x] = (byte)(tmp[x] | tmp[cols + x]);
+        }
+        for (int y = 1; y < rows - 1; y++)
+        {
+            int prev = (y - 1) * cols;
+            int curr = y * cols;
+            int next = (y + 1) * cols;
+            for (int x = 0; x < cols; x++)
+            {
+                dst[curr + x] = (byte)(tmp[prev + x] | tmp[curr + x] | tmp[next + x]);
+            }
+        }
+        int last = (rows - 1) * cols;
+        int beforeLast = (rows - 2) * cols;
+        for (int x = 0; x < cols; x++)
+        {
+            dst[last + x] = (byte)(tmp[beforeLast + x] | tmp[last + x]);
+        }
+    }
 
     private IReadOnlyList<TextBox> GetTextBoxes(DisposableNamedOnnxValue outputTensor, int rows, int cols,
         ScaleParam s, float boxScoreThresh, float boxThresh, float unClipRatio)
@@ -170,7 +211,6 @@ public sealed class TextDetector : IDisposable
         const float maxSideThresh = 3.0f; // Long Edge Threshold
         var rsBoxes = new List<TextBox>();
 
-        // Data preparation
         ReadOnlySpan<float> predData;
         if (outputTensor.AsTensor<float>() is DenseTensor<float> dt)
         {
@@ -181,35 +221,28 @@ public sealed class TextDetector : IDisposable
             predData = outputTensor.AsEnumerable<float>().ToArray();
         }
 
-        var gray8 = new SKImageInfo()
-        {
-            Height = rows,
-            Width = cols,
-            AlphaType = SKAlphaType.Opaque,
-            ColorType = SKColorType.Gray8
-        };
-
-        using var predImage = new SKBitmap(gray8);
-        using var thresholdMatBitmap = new SKBitmap(gray8);
-
+        int pixelCount = rows * cols;
+        byte[] thresholdPool = ArrayPool<byte>.Shared.Rent(pixelCount);
+        byte[] tmpPool = ArrayPool<byte>.Shared.Rent(pixelCount);
+        byte[] dilatedPool = ArrayPool<byte>.Shared.Rent(pixelCount);
         SKPoint[][] contours;
-
-        Span<byte> cbufMat = predImage.GetPixelSpan();
-        Span<byte> thresholdMat = thresholdMatBitmap.GetPixelSpan();
-
-        for (int i = 0; i < predData.Length; i++)
+        try
         {
-            float f = predData[i];
-            cbufMat[i] = (byte)MathF.Round(f * 255f);
-            thresholdMat[i] = f > boxThresh ? (byte)1 : (byte)0; // Thresholding
+            Span<byte> thresholdMat = thresholdPool.AsSpan(0, pixelCount);
+            for (int i = 0; i < pixelCount; i++)
+            {
+                thresholdMat[i] = predData[i] > boxThresh ? (byte)1 : (byte)0;
+            }
+
+            Span<byte> dilatedMat = dilatedPool.AsSpan(0, pixelCount);
+            DilateBinary3x3(thresholdMat, tmpPool.AsSpan(0, pixelCount), dilatedMat, rows, cols);
+            contours = FindContours(dilatedMat, rows, cols);
         }
-
-        using (var canvas = new SKCanvas(thresholdMatBitmap))
+        finally
         {
-            canvas.DrawBitmap(thresholdMatBitmap, 0, 0, _dilatePaint);
-            // TODO - Check dilate by rendering thresholdMatBitmap to file
-
-            contours = FindContours(thresholdMat, rows, cols);
+            ArrayPool<byte>.Shared.Return(thresholdPool);
+            ArrayPool<byte>.Shared.Return(tmpPool);
+            ArrayPool<byte>.Shared.Return(dilatedPool);
         }
 
         for (int i = 0; i < contours.Length; i++)
@@ -220,27 +253,27 @@ public sealed class TextDetector : IDisposable
                 continue;
             }
 
-            SKPoint[] minBox = GetMiniBox(contour, out float maxSide);
-            if (float.IsNaN(maxSide) || maxSide < maxSideThresh)
+            SKPoint[] minBox = GetMiniBox(contour, out float minSide, out float boxW, out float boxH);
+            if (float.IsNaN(minSide) || minSide < maxSideThresh)
             {
                 continue;
             }
 
-            // Score the complete contour to keep low-confidence box decisions stable.
-            double score = GetScore(contour, predImage);
+            // Score the complete contour directly on the float probability map (zero Skia allocations).
+            double score = GetScoreFast(contour, predData, cols, rows);
             if (score < boxScoreThresh)
             {
                 continue;
             }
 
-            SKPoint[]? clipBox = Unclip(minBox, unClipRatio);
+            SKPoint[]? clipBox = Unclip(minBox, boxW, boxH, unClipRatio);
             if (clipBox is null)
             {
                 continue;
             }
 
-            ReadOnlySpan<SKPoint> clipMinBox = GetMiniBox(clipBox, out maxSide);
-            if (float.IsNaN(maxSide) || maxSide < maxSideThresh + 2)
+            ReadOnlySpan<SKPoint> clipMinBox = GetMiniBox(clipBox, out minSide, out _, out _);
+            if (float.IsNaN(minSide) || minSide < maxSideThresh + 2)
             {
                 continue;
             }
@@ -259,13 +292,11 @@ public sealed class TextDetector : IDisposable
                 finalPoints[j] = new SKPointI(ptx, pty);
             }
 
-            var textBox = new TextBox
+            rsBoxes.Add(new TextBox
             {
                 Score = (float)score,
                 BoxPoints = finalPoints
-            };
-
-            rsBoxes.Add(textBox);
+            });
         }
 
         return SortBoxesInReadingOrder(rsBoxes);
@@ -312,17 +343,19 @@ public sealed class TextDetector : IDisposable
     /// </summary>
     /// <param name="contours"></param>
     /// <param name="minEdgeSize"><see cref="float.NaN"/> if not valid.</param>
-    private static SKPoint[] GetMiniBox(SKPoint[] contours, out float minEdgeSize)
+    private static SKPoint[] GetMiniBox(SKPoint[] contours, out float minEdgeSize, out float width, out float height)
     {
         SKPoint[] points = GeometryExtensions.MinimumAreaRectangle(contours);
 
         if (points.Length < 4)
         {
             minEdgeSize = float.NaN;
+            width = float.NaN;
+            height = float.NaN;
             return [];
         }
 
-        GeometryExtensions.GetSize(points, out float width, out float height);
+        GeometryExtensions.GetSize(points, out width, out height);
         minEdgeSize = MathF.Min(width, height);
 
         Array.Sort(points, CompareByX);
@@ -372,138 +405,78 @@ public sealed class TextDetector : IDisposable
         return -1;
     }
 
-    private static double GetScore(SKPoint[] contours, SKBitmap fMapMat)
+    /// <summary>
+    /// Exact scanline polygon fill directly over the float probability map (zero Skia allocations).
+    /// </summary>
+    private static double GetScoreFast(SKPoint[] contour, ReadOnlySpan<float> predData, int cols, int rows)
     {
-        short xmin = 9999;
-        short xmax = 0;
-        short ymin = 9999;
-        short ymax = 0;
+        int n = contour.Length;
+        if (n < 3) return 0;
 
-        try
+        float minYf = float.MaxValue, maxYf = float.MinValue;
+        for (int i = 0; i < n; i++)
         {
-            foreach (SKPoint point in contours)
-            {
-                if (point.X < xmin)
-                {
-                    xmin = (short)point.X;
-                }
-
-                if (point.X > xmax)
-                {
-                    xmax = (short)point.X;
-                }
-
-                if (point.Y < ymin)
-                {
-                    ymin = (short)point.Y;
-                }
-
-                if (point.Y > ymax)
-                {
-                    ymax = (short)point.Y;
-                }
-            }
-
-            // The cropped destBitmap shares the underlying pixel buffer with the source, so changes
-            // to either will affect both unless you copy it.
-            var roiBitmap = new SKBitmap();
-            if (!fMapMat.ExtractSubset(roiBitmap, new SKRectI(xmin - 1, ymin - 1, xmax, ymax)))
-            {
-                roiBitmap.Dispose();
-                throw new InvalidOperationException($"Could not extract subset for rect ({xmin - 1},{ymin - 1},{xmax},{ymax}) from {fMapMat.Width}x{fMapMat.Height} pred map.");
-            }
-
-            using (roiBitmap)
-            {
-                double sum = 0;
-                int count = 0;
-
-                int roiWidth = xmax - xmin + 1;
-                int roiHeight = ymax - ymin + 1;
-
-                var gray8 = new SKImageInfo()
-                {
-                    Height = roiHeight,
-                    Width = roiWidth,
-                    AlphaType = SKAlphaType.Opaque,
-                    ColorType = SKColorType.Gray8
-                };
-
-                using (var mask = new SKBitmap(gray8))
-                using (var canvas = new SKCanvas(mask))
-                using (var maskPaint = new SKPaint())
-                {
-                    maskPaint.Color = SKColors.White;
-                    maskPaint.Style = SKPaintStyle.Fill;
-
-                    canvas.Clear(SKColors.Black);
-
-                    using (var path = new SKPath())
-                    {
-                        SKPoint first = contours[0];
-                        path.MoveTo(first.X - xmin, first.Y - ymin);
-                        for (int p = 1; p < contours.Length; p++)
-                        {
-                            SKPoint point = contours[p];
-                            path.LineTo(point.X - xmin, point.Y - ymin);
-                        }
-
-                        path.Close();
-
-                        canvas.DrawPath(path, maskPaint);
-                    }
-
-                    //#if DEBUG
-                    //  using (var fs = new FileStream($"mask_{Guid.NewGuid()}.png", FileMode.Create))
-                    //  {
-                    //      mask.Encode(fs, SKEncodedImageFormat.Png, 100);
-                    //  }
-                    //#endif
-
-                    ReadOnlySpan<byte> maskSpan = mask.GetPixelSpan();
-                    ReadOnlySpan<byte> roiSpan = roiBitmap.GetPixelSpan();
-                    int roiRowBytes = roiBitmap.RowBytes;
-
-                    // maskSpan is roiWidth*roiHeight (packed), but roiSpan uses the source stride (roiRowBytes,
-                    // because of ExtractSubset()), so we must convert the flat mask index to (row, col) to get
-                    // the correct roiSpan offset.
-                    System.Diagnostics.Debug.Assert(maskSpan.Length == roiWidth * roiHeight);
-
-                    for (int i = 0; i < maskSpan.Length; i++)
-                    {
-                        if (maskSpan[i] == 0)
-                        {
-                            continue;
-                        }
-
-                        int row = i / roiWidth;
-                        int col = i % roiWidth;
-                        sum += roiSpan[row * roiRowBytes + col];
-                        count++;
-                    }
-                }
-
-                if (count == 0)
-                {
-                    return 0;
-                }
-
-                return sum / count / byte.MaxValue;
-            }
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(ex.Message + ex.StackTrace);
+            float y = contour[i].Y;
+            if (y < minYf) minYf = y;
+            if (y > maxYf) maxYf = y;
         }
 
-        return 0;
+        int yStart = Math.Clamp((int)MathF.Floor(minYf), 0, rows - 1);
+        int yEnd = Math.Clamp((int)MathF.Ceiling(maxYf), 0, rows - 1);
+
+        Span<float> xs = n <= 64 ? stackalloc float[64] : new float[n];
+        double sum = 0;
+        int count = 0;
+
+        for (int y = yStart; y <= yEnd; y++)
+        {
+            float scanY = y + 0.5f;
+            int nodes = 0;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                float yi = contour[i].Y;
+                float yj = contour[j].Y;
+                if ((yi <= scanY && yj > scanY) || (yj <= scanY && yi > scanY))
+                {
+                    float xi = contour[i].X;
+                    float xj = contour[j].X;
+                    xs[nodes++] = xi + (scanY - yi) * (xj - xi) / (yj - yi);
+                }
+            }
+
+            if (nodes < 2) continue;
+
+            // Insertion sort (almost always 2 nodes for convex/text contours)
+            for (int a = 1; a < nodes; a++)
+            {
+                float key = xs[a];
+                int b = a - 1;
+                while (b >= 0 && xs[b] > key)
+                {
+                    xs[b + 1] = xs[b];
+                    b--;
+                }
+                xs[b + 1] = key;
+            }
+
+            int rowOffset = y * cols;
+            for (int k = 0; k + 1 < nodes; k += 2)
+            {
+                int x0 = Math.Clamp((int)MathF.Ceiling(xs[k] - 0.5f), 0, cols - 1);
+                int x1 = Math.Clamp((int)MathF.Floor(xs[k + 1] - 0.5f), 0, cols - 1);
+                for (int x = x0; x <= x1; x++)
+                {
+                    sum += predData[rowOffset + x];
+                    count++;
+                }
+            }
+        }
+
+        return count == 0 ? 0 : sum / count;
     }
 
-    private static SKPoint[]? Unclip(SKPoint[] box, float unclipRatio)
+    private static SKPoint[]? Unclip(SKPoint[] box, float width, float height, float unclipRatio)
     {
-        SKPoint[] points = GeometryExtensions.MinimumAreaRectangle(box);
-        GeometryExtensions.GetSize(points, out float width, out float height);
-
         if (float.IsNaN(width) || float.IsNaN(height))
         {
             return null;
@@ -595,10 +568,8 @@ public sealed class TextDetector : IDisposable
 
     public void Dispose()
     {
-        // See TextRecognizer.Dispose: null until InitModel has run. The Skia fields are
-        // assigned at construction, so they are always safe to dispose.
+        // Null when InitModel was never reached: the models are loaded separately from
+        // construction, so a caller whose load failed still disposes a half-built instance.
         _dbNet?.Dispose();
-        _dilatePaint.Dispose();
-        _dilateFilter.Dispose();
     }
 }

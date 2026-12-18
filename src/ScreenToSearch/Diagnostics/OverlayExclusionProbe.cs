@@ -63,16 +63,36 @@ internal static class OverlayExclusionProbe
 
     private static Color Sample(MonitorFrame frame, Point screenPixel)
     {
+        var x = screenPixel.X - frame.Monitor.PixelBounds.X;
+        var y = screenPixel.Y - frame.Monitor.PixelBounds.Y;
+        if (frame.RawBgra is { } raw)
+        {
+            var offset = y * frame.Stride + x * 4;
+            return Color.FromArgb(255, raw[offset + 2], raw[offset + 1], raw[offset]);
+        }
         using var stream = new MemoryStream(frame.Png);
         using var bitmap = new Bitmap(stream);
-        return bitmap.GetPixel(screenPixel.X - frame.Monitor.PixelBounds.X,
-            screenPixel.Y - frame.Monitor.PixelBounds.Y);
+        return bitmap.GetPixel(x, y);
     }
 
     private static bool IsMagenta(Color color) => color.R > 235 && color.G < 30 && color.B > 235;
 
     private static string FindMagenta(MonitorFrame frame)
     {
+        if (frame.RawBgra is { } raw)
+        {
+            for (var y = 0; y < frame.Height; y += 10)
+            {
+                var row = y * frame.Stride;
+                for (var x = 0; x < frame.Width; x += 10)
+                {
+                    var off = row + x * 4;
+                    if (raw[off + 2] > 235 && raw[off + 1] < 30 && raw[off] > 235)
+                        return $"({x + frame.Monitor.PixelBounds.X},{y + frame.Monitor.PixelBounds.Y})";
+                }
+            }
+            return "none";
+        }
         using var stream = new MemoryStream(frame.Png);
         using var bitmap = new Bitmap(stream);
         for (var y = 0; y < bitmap.Height; y += 10)

@@ -54,10 +54,12 @@ internal static class StageZeroSelfTest
             }).ToArray();
             var active = monitors.First(m => m.IsPrimary);
             var frame = await Task.Run(() => capture.Capture(active));
-            results["capture"] = new { bytes = frame.Png.Length, ms = frame.CaptureTime.TotalMilliseconds,
+            results["capture"] = new { bytes = frame.RawBgra?.Length ?? frame.Png.Length, ms = frame.CaptureTime.TotalMilliseconds,
                 width = active.PixelBounds.Width, height = active.PixelBounds.Height };
             var monitorOcrTimer = System.Diagnostics.Stopwatch.StartNew();
-            var monitorOcr = await new ScreenOcrPipeline().RecognizeAsync(frame.Png);
+            var monitorOcr = frame.RawBgra is { } raw
+                ? await new ScreenOcrPipeline().RecognizeRawAsync(raw, frame.Width, frame.Height, frame.Stride)
+                : await new ScreenOcrPipeline().RecognizeAsync(frame.Png);
             results["monitorOcr"] = new { ms = monitorOcrTimer.ElapsedMilliseconds,
                 words = monitorOcr.Lines.Sum(l => l.Words.Count) };
 

@@ -1,6 +1,10 @@
+using System.Buffers;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace screen_to_search;
@@ -13,9 +17,8 @@ internal sealed class CaptureSurface : Form
     {
         public required SelectionMode Mode { get; set; }
         public required Rectangle Bounds { get; init; }
-        public required byte[] ImagePng { get; init; }
-        public byte[]? OcrImagePng { get; set; }
-        public IReadOnlyList<Point>? Polygon { get; init; }
+        public (byte[] Bgra, int Width, int Height, int Stride)? OcrRawCrop { get; set; }
+        public Point[]? Polygon { get; init; }
         public int FirstWord { get; init; } = -1;
         public int LastWord { get; init; } = -1;
         public IReadOnlySet<int>? SelectedWords { get; init; }
@@ -26,7 +29,22 @@ internal sealed class CaptureSurface : Form
         public bool TextReady { get; set; }
     }
 
+    private static readonly byte[] ShadeLut = CreateShadeLut();
+
     private readonly Bitmap _frame;
+    private readonly Bitmap _shadedFrame;
+    private readonly SolidBrush _selectedBrush = new(Color.FromArgb(100, 67, 132, 255));
+    private readonly Pen _qrEdgePen = new(Color.FromArgb(20, 26, 41), 5);
+    private readonly Pen _qrBorderPen = new(Color.FromArgb(104, 218, 255), 2);
+    private readonly Pen _qrActivePen = new(Color.White, 2);
+    private readonly Pen _outlineOuterPen = new(Color.FromArgb(45, 105, 244), 5);
+    private readonly Pen _outlineInnerPen = new(Color.White, 2);
+    private readonly Pen _lassoPen = new(Color.White, 3) { DashStyle = DashStyle.Dash };
+    private readonly Font _buttonFont = new("Segoe UI", 9.5f);
+    private byte[]? _frameRawBgra;
+    private readonly int _frameWidth;
+    private readonly int _frameHeight;
+    private readonly int _frameStride;
     private byte[]? _framePng;
     private readonly AppSettings _settings;
     private readonly NeuralOcrService _cropOcr = new();
@@ -64,11 +82,24 @@ internal sealed class CaptureSurface : Form
 
     public CaptureSurface(MonitorFrame captured, AppSettings settings)
     {
-        _framePng = captured.Png;
         _settings = settings;
-        using var stream = new MemoryStream(captured.Png);
-        using var decoded = new Bitmap(stream);
-        _frame = new Bitmap(decoded);
+        _frameWidth = captured.Width;
+        _frameHeight = captured.Height;
+        _frameStride = captured.Stride;
+        if (captured.RawBgra is { } raw)
+        {
+            _frameRawBgra = raw;
+            _frame = MonitorFrame.CreateBitmapFromRaw(raw, captured.Width, captured.Height, captured.Stride);
+            _shadedFrame = CreateShadedBitmapFromRaw(raw, captured.Width, captured.Height, captured.Stride);
+        }
+        else
+        {
+            _framePng = captured.Png;
+            using var stream = new MemoryStream(captured.Png);
+            using var decoded = new Bitmap(stream);
+            _frame = CopyToOpaque32bpp(decoded);
+            _shadedFrame = CreateShadedBitmap(_frame);
+        }
 
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
@@ -166,7 +197,7 @@ internal sealed class CaptureSurface : Form
         _actions.Controls.Add(button);
     }
 
-    private static Button MakeButton(string label, int width) => new()
+    private Button MakeButton(string label, int width) => new()
     {
         Text = label,
         AccessibleName = label,
@@ -176,15 +207,96 @@ internal sealed class CaptureSurface : Form
         FlatStyle = FlatStyle.Flat,
         BackColor = Color.FromArgb(51, 70, 111),
         ForeColor = Color.White,
-        Font = new Font("Segoe UI", 9.5f),
+        Font = _buttonFont,
         Cursor = Cursors.Hand,
         TabStop = true
     };
+
+    private static byte[] CreateShadeLut()
+    {
+        // Alpha 105/255 black overlay over opaque pixels: out = in * (255 - 105) / 255.
+        var lut = new byte[256];
+        for (var i = 0; i < 256; i++)
+            lut[i] = (byte)((i * 150 + 127) / 255);
+        return lut;
+    }
+
+    private static Bitmap CopyToOpaque32bpp(Bitmap source)
+    {
+        var copy = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppRgb);
+        using var g = Graphics.FromImage(copy);
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.DrawImage(source, new Rectangle(0, 0, source.Width, source.Height),
+            new Rectangle(0, 0, source.Width, source.Height), GraphicsUnit.Pixel);
+        return copy;
+    }
+
+    private static Bitmap CreateShadedBitmapFromRaw(byte[] rawBgra, int width, int height, int stride)
+    {
+        var shaded = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+        var data = shaded.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        var rowBuf = ArrayPool<byte>.Shared.Rent(stride);
+        try
+        {
+            var lut = ShadeLut;
+            ref byte lutRef = ref lut[0];
+            ref byte srcBase = ref MemoryMarshal.GetArrayDataReference(rawBgra);
+            ref byte dstBase = ref MemoryMarshal.GetArrayDataReference(rowBuf);
+            for (var y = 0; y < height; y++)
+            {
+                ref byte rowSrc = ref Unsafe.Add(ref srcBase, y * stride);
+                for (var i = 0; i < stride; i += 4)
+                {
+                    Unsafe.Add(ref dstBase, i) = Unsafe.Add(ref lutRef, Unsafe.Add(ref rowSrc, i));
+                    Unsafe.Add(ref dstBase, i + 1) = Unsafe.Add(ref lutRef, Unsafe.Add(ref rowSrc, i + 1));
+                    Unsafe.Add(ref dstBase, i + 2) = Unsafe.Add(ref lutRef, Unsafe.Add(ref rowSrc, i + 2));
+                    Unsafe.Add(ref dstBase, i + 3) = 255;
+                }
+                Marshal.Copy(rowBuf, 0, data.Scan0 + y * data.Stride, stride);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rowBuf);
+            shaded.UnlockBits(data);
+        }
+        return shaded;
+    }
+
+    private static Bitmap CreateShadedBitmap(Bitmap source)
+    {
+        var width = source.Width;
+        var height = source.Height;
+        var stride = width * 4;
+        var raw = ArrayPool<byte>.Shared.Rent(height * stride);
+        try
+        {
+            var data = source.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                if (data.Stride == stride)
+                    Marshal.Copy(data.Scan0, raw, 0, height * stride);
+                else
+                    for (var y = 0; y < height; y++)
+                        Marshal.Copy(data.Scan0 + y * data.Stride, raw, y * stride, stride);
+            }
+            finally { source.UnlockBits(data); }
+            return CreateShadedBitmapFromRaw(raw, width, height, stride);
+        }
+        finally { ArrayPool<byte>.Shared.Return(raw); }
+    }
 
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
         Activate();
+        if (_frameRawBgra is { } raw)
+        {
+            _frameRawBgra = null;
+            _ = ScanQrCodesRawAsync(raw, _frameWidth, _frameHeight, _frameStride);
+            _ = RecognizeFrameRawAsync(raw, _frameWidth, _frameHeight, _frameStride);
+            return;
+        }
         var image = _framePng;
         _framePng = null;
         if (image is null) return;
@@ -192,22 +304,13 @@ internal sealed class CaptureSurface : Form
         _ = RecognizeFrameAsync(image);
     }
 
-    private async Task ScanQrCodesAsync(byte[] image)
+    private async Task ScanQrCodesRawAsync(byte[] rawBgra, int width, int height, int stride)
     {
         try
         {
             var token = _captureCancellation.Token;
-            var targets = await Task.Run(() => ScreenQrScanner.FindCodes(image, token), token);
-            RunOnUi(() =>
-            {
-                _qrTargets = targets;
-                if (_mode == SelectionMode.Smart && targets.Length > 0)
-                {
-                    PositionToolbar();
-                    if (_selection is null) SetStatus("Click a highlighted QR code or press Q.");
-                    Invalidate();
-                }
-            });
+            var targets = await Task.Run(() => ScreenQrScanner.FindCodes(rawBgra, width, height, stride, token), token);
+            ApplyQrTargets(targets);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -216,36 +319,38 @@ internal sealed class CaptureSurface : Form
         }
     }
 
-    private async Task RecognizeFrameAsync(byte[] image)
+    private async Task ScanQrCodesAsync(byte[] image)
     {
         try
         {
-            var detailed = await _screenOcr.RecognizeAsync(image, _captureCancellation.Token);
-            RunOnUi(() =>
-            {
-                if (_selection is null && !_dragging)
-                {
-                    _lines = detailed.Lines;
-                    _focusedWord = _hoverWord = _hoverLine = -1;
-                    _focusedCharacter = 0;
-                    _keyboardAnchor = null;
-                    _hoverCharacter = null;
-                }
-                else
-                {
-                    var merged = new OcrDocumentBuilder(new OcrDocument("", _lines));
-                    merged.Add(detailed, new Rectangle(Point.Empty, _frame.Size));
-                    _lines = merged.Build().Lines;
-                }
-                RebuildTextTargets();
-                if (_selection is null)
-                    SetStatus(_mode == SelectionMode.Smart && _qrTargets.Length > 0
-                        ? "Click a highlighted QR code or press Q."
-                        : _hits.Count == 0
-                            ? "No words found. Drag an area to select its image."
-                            : $"{_hits.Count} words ready. Tap/sweep text, or drag a text-free area for its image.");
-                Invalidate();
-            });
+            var token = _captureCancellation.Token;
+            var targets = await Task.Run(() => ScreenQrScanner.FindCodes(image, token), token);
+            ApplyQrTargets(targets);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"QR recognition unavailable: {ex.Message}");
+        }
+    }
+
+    private void ApplyQrTargets(QrCodeTarget[] targets) => RunOnUi(() =>
+    {
+        _qrTargets = targets;
+        if (_mode == SelectionMode.Smart && targets.Length > 0)
+        {
+            PositionToolbar();
+            if (_selection is null) SetStatus("Click a highlighted QR code or press Q.");
+            Invalidate();
+        }
+    });
+
+    private async Task RecognizeFrameRawAsync(byte[] rawBgra, int width, int height, int stride)
+    {
+        try
+        {
+            var detailed = await _screenOcr.RecognizeRawAsync(rawBgra, width, height, stride, _captureCancellation.Token);
+            ApplyFrameOcr(detailed);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -253,6 +358,46 @@ internal sealed class CaptureSurface : Form
             RunOnUi(() => SetStatus($"OCR unavailable: {ex.Message}"));
         }
     }
+
+    private async Task RecognizeFrameAsync(byte[] image)
+    {
+        try
+        {
+            var detailed = await _screenOcr.RecognizeAsync(image, _captureCancellation.Token);
+            ApplyFrameOcr(detailed);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            RunOnUi(() => SetStatus($"OCR unavailable: {ex.Message}"));
+        }
+    }
+
+    private void ApplyFrameOcr(OcrDocument detailed) => RunOnUi(() =>
+    {
+        if (_selection is null && !_dragging)
+        {
+            _lines = detailed.Lines;
+            _focusedWord = _hoverWord = _hoverLine = -1;
+            _focusedCharacter = 0;
+            _keyboardAnchor = null;
+            _hoverCharacter = null;
+        }
+        else
+        {
+            var merged = new OcrDocumentBuilder(new OcrDocument("", _lines));
+            merged.Add(detailed, new Rectangle(Point.Empty, _frame.Size));
+            _lines = merged.Build().Lines;
+        }
+        RebuildTextTargets();
+        if (_selection is null)
+            SetStatus(_mode == SelectionMode.Smart && _qrTargets.Length > 0
+                ? "Click a highlighted QR code or press Q."
+                : _hits.Count == 0
+                    ? "No words found. Drag an area to select its image."
+                    : $"{_hits.Count} words ready. Tap/sweep text, or drag a text-free area for its image.");
+        Invalidate();
+    });
 
     private void SetMode(SelectionMode mode)
     {
@@ -278,29 +423,46 @@ internal sealed class CaptureSurface : Form
     {
         base.OnPaint(e);
         var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.DrawImage(_frame, ClientRectangle);
-        using (var shade = new SolidBrush(Color.FromArgb(105, 0, 0, 0)))
-            g.FillRectangle(shade, ClientRectangle);
+        var clip = Rectangle.Intersect(e.ClipRectangle, ClientRectangle);
+        if (clip.IsEmpty) clip = ClientRectangle;
+
+        // Blit only the dirty region from the pre-shaded opaque 32bpp bitmap (zero per-frame alpha fill).
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.None;
+        g.DrawImage(_shadedFrame, clip, clip, GraphicsUnit.Pixel);
 
         if (_selection is not null && (_selection.QrCode is null || _mode != SelectionMode.Smart))
         {
-            var state = g.Save();
-            if (_selection.Polygon is { Count: >= 3 } polygon)
+            var selBounds = Rectangle.Intersect(_selection.Bounds, clip);
+            if (!selBounds.IsEmpty)
             {
-                using var path = new GraphicsPath();
-                path.AddPolygon(polygon.ToArray());
-                g.SetClip(path, CombineMode.Intersect);
+                if (_selection.Polygon is { Length: >= 3 } polygon)
+                {
+                    var state = g.Save();
+                    using var path = new GraphicsPath();
+                    path.AddPolygon(polygon);
+                    g.SetClip(path, CombineMode.Intersect);
+                    g.DrawImage(_frame, selBounds, selBounds, GraphicsUnit.Pixel);
+                    g.Restore(state);
+                }
+                else
+                {
+                    g.DrawImage(_frame, selBounds, selBounds, GraphicsUnit.Pixel);
+                }
             }
-            else g.SetClip(_selection.Bounds, CombineMode.Intersect);
-            g.DrawImage(_frame, ClientRectangle);
-            g.Restore(state);
-            DrawOutline(g, _selection.Bounds, _selection.Polygon);
         }
+
+        g.CompositingMode = CompositingMode.SourceOver;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        if (_selection is not null && (_selection.QrCode is null || _mode != SelectionMode.Smart))
+            DrawOutline(g, _selection.Bounds, _selection.Polygon);
 
         if (_mode is SelectionMode.Smart or SelectionMode.Text)
         {
             IReadOnlySet<int>? selectedWords = null;
+            (int First, int Last)? selectedRangeBounds = null;
             OcrTextRange? characterRange = null;
             if (_dragging && _dragGroup is not null && _start is not null && _drawing.Count > 0)
             {
@@ -316,9 +478,8 @@ internal sealed class CaptureSurface : Form
                     {
                         var range = OcrSelection.TapRange(_hits, _dragGroup, _dragWordStart,
                             _mode == SelectionMode.Text);
-                        selectedWords = range is { } target
-                            ? Enumerable.Range(target.First, target.Last - target.First + 1).ToHashSet()
-                            : _dragGroup.WordIndices.ToHashSet();
+                        if (range is { } target) selectedRangeBounds = (target.First, target.Last);
+                        else selectedWords = _dragGroup.WordIndices.ToHashSet();
                     }
                 }
                 else
@@ -330,7 +491,7 @@ internal sealed class CaptureSurface : Form
                         {
                             var first = Math.Min(_dragWordStart, endWord);
                             var last = Math.Max(_dragWordStart, endWord);
-                            selectedWords = Enumerable.Range(first, last - first + 1).ToHashSet();
+                            selectedRangeBounds = (first, last);
                         }
                         else
                             characterRange = OcrTextRange.Between(
@@ -345,37 +506,45 @@ internal sealed class CaptureSurface : Form
                 characterRange = _selection.CharacterRange;
             }
 
-            using var selectedBrush = new SolidBrush(Color.FromArgb(100, 67, 132, 255));
             if (characterRange is { } selectedRange)
             {
                 for (var i = selectedRange.First.WordIndex; i <= selectedRange.Last.WordIndex; i++)
                 {
                     var word = _hits[i].Word;
                     var (first, last) = OcrSelection.CharacterIndices(selectedRange, i, word);
-                    DrawHighlight(g, OcrSelection.SelectedBounds(word, first, last), selectedBrush);
+                    DrawHighlightIfVisible(g, OcrSelection.SelectedBounds(word, first, last), clip);
                 }
+            }
+            else if (selectedRangeBounds is { } spanRange)
+            {
+                var lo = Math.Max(0, spanRange.First);
+                var hi = Math.Min(_hits.Count - 1, spanRange.Last);
+                for (var index = lo; index <= hi; index++)
+                    DrawHighlightIfVisible(g, _hits[index].Word.Bounds, clip);
             }
             else if (selectedWords is not null)
                 foreach (var index in selectedWords)
                     if (index >= 0 && index < _hits.Count)
-                        DrawHighlight(g, _hits[index].Word.Bounds, selectedBrush);
+                        DrawHighlightIfVisible(g, _hits[index].Word.Bounds, clip);
 
-            DrawFocus(g, _hoverWord, selectedWords, characterRange);
-            if (_focusedWord != _hoverWord) DrawFocus(g, _focusedWord, selectedWords, characterRange);
+            DrawFocus(g, _hoverWord, selectedWords, selectedRangeBounds, characterRange, clip);
+            if (_focusedWord != _hoverWord)
+                DrawFocus(g, _focusedWord, selectedWords, selectedRangeBounds, characterRange, clip);
         }
 
         if (_mode == SelectionMode.Smart && _qrTargets.Length > 0)
         {
-            using var edge = new Pen(Color.FromArgb(20, 26, 41), 5);
-            using var border = new Pen(Color.FromArgb(104, 218, 255), 2);
-            using var active = new Pen(Color.White, 2);
             foreach (var code in _qrTargets)
             {
                 var bounds = code.Bounds;
+                var inflated = Rectangle.Inflate(bounds, 4, 4);
+                if (!inflated.IntersectsWith(clip)) continue;
+                g.CompositingMode = CompositingMode.SourceCopy;
                 g.DrawImage(_frame, bounds, bounds, GraphicsUnit.Pixel);
-                g.DrawRectangle(edge, bounds);
+                g.CompositingMode = CompositingMode.SourceOver;
+                g.DrawRectangle(_qrEdgePen, bounds);
                 g.DrawRectangle(ReferenceEquals(code, _hoverQr) || ReferenceEquals(code, _selection?.QrCode)
-                    ? active : border, bounds);
+                    ? _qrActivePen : _qrBorderPen, bounds);
             }
         }
 
@@ -391,22 +560,24 @@ internal sealed class CaptureSurface : Form
         }
         if (_dragging && _mode == SelectionMode.Lasso && _drawing.Count > 1)
         {
-            using var pen = new Pen(Color.White, 3) { DashStyle = DashStyle.Dash };
-            g.DrawLines(pen, _drawing.ToArray());
+            g.DrawLines(_lassoPen, CollectionsMarshal.AsSpan(_drawing).ToArray());
         }
     }
 
-    private static void DrawHighlight(Graphics graphics, PixelBounds bounds, Brush brush)
+    private void DrawHighlightIfVisible(Graphics graphics, PixelBounds bounds, Rectangle clip)
     {
         var box = BoundsRectangle(bounds);
-        graphics.FillRectangle(brush, box);
+        if (!Rectangle.Inflate(box, 2, 2).IntersectsWith(clip)) return;
+        graphics.FillRectangle(_selectedBrush, box);
         graphics.DrawRectangle(Pens.White, box);
     }
 
     private void DrawFocus(Graphics graphics, int index, IReadOnlySet<int>? selectedWords,
-        OcrTextRange? characterRange)
+        (int First, int Last)? selectedRangeBounds, OcrTextRange? characterRange, Rectangle clip)
     {
-        if (index < 0 || index >= _hits.Count || selectedWords?.Contains(index) == true)
+        if (index < 0 || index >= _hits.Count
+            || selectedWords?.Contains(index) == true
+            || selectedRangeBounds is { } sr && index >= sr.First && index <= sr.Last)
             return;
         var word = _hits[index].Word;
         var character = index == _hoverWord && _hoverCharacter is { } position
@@ -419,22 +590,22 @@ internal sealed class CaptureSurface : Form
         }
         var bounds = _mode == SelectionMode.Text && character >= 0
             ? OcrSelection.SelectedBounds(word, character, character) : word.Bounds;
-        graphics.DrawRectangle(Pens.White, BoundsRectangle(bounds));
+        var box = BoundsRectangle(bounds);
+        if (!Rectangle.Inflate(box, 2, 2).IntersectsWith(clip)) return;
+        graphics.DrawRectangle(Pens.White, box);
     }
 
-    private static void DrawOutline(Graphics graphics, Rectangle bounds, IReadOnlyList<Point>? polygon)
+    private void DrawOutline(Graphics graphics, Rectangle bounds, Point[]? polygon)
     {
-        using var outer = new Pen(Color.FromArgb(45, 105, 244), 5);
-        using var inner = new Pen(Color.White, 2);
-        if (polygon is { Count: >= 3 })
+        if (polygon is { Length: >= 3 })
         {
-            graphics.DrawPolygon(outer, polygon.ToArray());
-            graphics.DrawPolygon(inner, polygon.ToArray());
+            graphics.DrawPolygon(_outlineOuterPen, polygon);
+            graphics.DrawPolygon(_outlineInnerPen, polygon);
         }
         else if (bounds.Width > 0 && bounds.Height > 0)
         {
-            graphics.DrawRectangle(outer, bounds);
-            graphics.DrawRectangle(inner, bounds);
+            graphics.DrawRectangle(_outlineOuterPen, bounds);
+            graphics.DrawRectangle(_outlineInnerPen, bounds);
         }
     }
 
@@ -483,12 +654,15 @@ internal sealed class CaptureSurface : Form
                 ? OcrSelection.PositionAt(_hits, hover, e.Location) : null;
             if (hover != _hoverWord || line != _hoverLine || !ReferenceEquals(qr, _hoverQr))
             {
+                var oldWord = _hoverWord;
+                var oldQr = _hoverQr;
                 _hoverQr = qr;
                 _hoverWord = hover;
                 _hoverLine = line;
                 _hoverCharacter = character;
                 Cursor = qr is not null || hover >= 0 || line >= 0 ? Cursors.Hand : Cursors.Cross;
-                Invalidate();
+                InvalidateHoverTarget(oldWord, oldQr);
+                InvalidateHoverTarget(hover, qr);
             }
             else if (character != _hoverCharacter)
             {
@@ -502,20 +676,53 @@ internal sealed class CaptureSurface : Form
         }
         var point = Clamp(e.Location);
         if (_drawing.Count > 0 && DistanceSquared(_drawing[^1], point) <= 9) return;
+        var prevEnd = _drawing.Count > 0 ? _drawing[^1] : point;
         if (_mode == SelectionMode.Lasso || _drawing.Count < 2) _drawing.Add(point);
         else _drawing[^1] = point;
-        Invalidate();
+        if (_mode == SelectionMode.Rectangle || (_mode == SelectionMode.Smart && _dragGroup is null))
+        {
+            var oldRect = Rectangle.Inflate(SelectionImage.RectangleBetween(_start!.Value, prevEnd, _frame.Size), 6, 6);
+            var newRect = Rectangle.Inflate(SelectionImage.RectangleBetween(_start.Value, point, _frame.Size), 6, 6);
+            Invalidate(Rectangle.Union(oldRect, newRect));
+        }
+        else if (_mode == SelectionMode.Lasso && _drawing.Count >= 2)
+        {
+            var seg = Rectangle.Inflate(SelectionImage.RectangleBetween(prevEnd, point, _frame.Size), 6, 6);
+            Invalidate(seg);
+        }
+        else
+        {
+            Invalidate();
+        }
+    }
+
+    private void InvalidateHoverTarget(int wordIndex, QrCodeTarget? qr)
+    {
+        if (qr is not null)
+        {
+            var r = qr.Bounds;
+            r.Inflate(6, 6);
+            Invalidate(r);
+        }
+        if (wordIndex >= 0 && wordIndex < _hits.Count)
+        {
+            var r = BoundsRectangle(_hits[wordIndex].Word.Bounds);
+            r.Inflate(4, 4);
+            Invalidate(r);
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
         if (_dragging || _hoverQr is null && _hoverWord < 0 && _hoverLine < 0) return;
+        var oldWord = _hoverWord;
+        var oldQr = _hoverQr;
         _hoverQr = null;
         _hoverWord = _hoverLine = -1;
         _hoverCharacter = null;
         Cursor = Cursors.Cross;
-        Invalidate();
+        InvalidateHoverTarget(oldWord, oldQr);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -604,7 +811,6 @@ internal sealed class CaptureSurface : Form
         {
             Mode = SelectionMode.Smart,
             Bounds = code.Bounds,
-            ImagePng = SelectionImage.Crop(_frame, code.Bounds),
             QrCode = code,
             Text = code.Text,
             TextReady = true
@@ -620,7 +826,6 @@ internal sealed class CaptureSurface : Form
         {
             Mode = SelectionMode.Text,
             Bounds = bounds,
-            ImagePng = SelectionImage.Crop(_frame, bounds),
             FirstWord = group.WordIndices[0],
             LastWord = group.WordIndices[^1],
             SelectedWords = group.WordIndices.ToHashSet(),
@@ -655,7 +860,6 @@ internal sealed class CaptureSurface : Form
         {
             Mode = SelectionMode.Text,
             Bounds = bounds,
-            ImagePng = SelectionImage.Crop(_frame, bounds),
             FirstWord = range.First.WordIndex,
             LastWord = range.Last.WordIndex,
             CharacterRange = range,
@@ -677,7 +881,6 @@ internal sealed class CaptureSurface : Form
         {
             Mode = SelectionMode.Text,
             Bounds = bounds,
-            ImagePng = SelectionImage.Crop(_frame, bounds),
             FirstWord = low,
             LastWord = high,
             SelectedWords = Enumerable.Range(low, high - low + 1).ToHashSet(),
@@ -694,7 +897,6 @@ internal sealed class CaptureSurface : Form
         {
             Mode = SelectionMode.Text,
             Bounds = bounds,
-            ImagePng = SelectionImage.Crop(_frame, bounds),
             SelectedWords = words.ToHashSet(),
             Text = OcrSelection.TextForIndices(_hits, words),
             TextReady = true
@@ -702,40 +904,40 @@ internal sealed class CaptureSurface : Form
         SetStatus("Text selected from the area. Choose a text or image action.");
     }
 
-    private void SelectShape(Rectangle bounds, IReadOnlyList<Point>? polygon, bool autoClassify = false)
+    private void SelectShape(Rectangle bounds, Point[]? polygon, bool autoClassify = false)
     {
         if (bounds.Width < 8 || bounds.Height < 8)
         {
             SetStatus("Draw a larger selection.");
             return;
         }
-        var image = SelectionImage.Crop(_frame, bounds, polygon);
-        var ocrImage = polygon is null ? image : SelectionImage.Crop(_frame, bounds, polygon, whiteOutside: true);
+        var ocrCrop = SelectionImage.CropRawBgra(_frame, bounds, polygon, whiteOutside: polygon is not null);
         var selection = new SelectionState
         {
             Mode = autoClassify ? SelectionMode.Rectangle : _mode,
             Bounds = bounds,
             Polygon = polygon,
-            ImagePng = image,
-            OcrImagePng = ocrImage,
+            OcrRawCrop = ocrCrop,
             AutoClassify = autoClassify
         };
         Commit(selection);
         SetStatus("Image selected. Reading text in the crop…");
-        _ = RecognizeSelectionAsync(selection, ocrImage, _selectionVersion);
+        _ = RecognizeSelectionAsync(selection, ocrCrop, _selectionVersion);
     }
 
-    private async Task RecognizeSelectionAsync(SelectionState selection, byte[] image, int version)
+    private async Task RecognizeSelectionAsync(SelectionState selection,
+        (byte[] Bgra, int Width, int Height, int Stride) crop, int version)
     {
         try
         {
-            var document = await _cropOcr.RecognizeAsync(image, _captureCancellation.Token);
+            var document = await _cropOcr.RecognizeRawAsync(crop.Bgra, crop.Width, crop.Height, crop.Stride,
+                _captureCancellation.Token);
             RunOnUi(() =>
             {
                 if (version != _selectionVersion || !ReferenceEquals(selection, _selection)) return;
                 selection.Text = document.Text.Trim();
                 selection.TextReady = true;
-                selection.OcrImagePng = null;
+                selection.OcrRawCrop = null;
                 if (selection.AutoClassify && selection.Text.Length > 0)
                     selection.Mode = SelectionMode.Text;
                 SetStatus(selection.Text.Length > 0
@@ -758,8 +960,9 @@ internal sealed class CaptureSurface : Form
             SetStatus("Checking for small text at that point…");
             var area = Rectangle.Intersect(new Rectangle(Point.Empty, _frame.Size),
                 new Rectangle(point.X - 120, point.Y - 55, 240, 110));
-            var crop = SelectionImage.Crop(_frame, area);
-            var result = await _cropOcr.RecognizeAsync(crop, _captureCancellation.Token, includeCharacters: true);
+            var crop = SelectionImage.CropRawBgra(_frame, area);
+            var result = await _cropOcr.RecognizeRawAsync(crop.Bgra, crop.Width, crop.Height, crop.Stride,
+                _captureCancellation.Token, includeCharacters: true);
             RunOnUi(() =>
             {
                 if (version != _selectionVersion) return;
@@ -811,8 +1014,8 @@ internal sealed class CaptureSurface : Form
         _keyboardAnchor = null;
         _selectionVersion++;
         UpdateActions();
-        if (_selection is { TextReady: false, OcrImagePng: not null } pending)
-            _ = RecognizeSelectionAsync(pending, pending.OcrImagePng, _selectionVersion);
+        if (_selection is { TextReady: false, OcrRawCrop: { } pendingCrop } pending)
+            _ = RecognizeSelectionAsync(pending, pendingCrop, _selectionVersion);
         SetStatus(_selection is null ? "Selection undone." : "Previous selection restored.");
         Invalidate();
     }
@@ -886,8 +1089,10 @@ internal sealed class CaptureSurface : Form
         if (_selection is null) { SetStatus("Select text or an image first."); return; }
         try
         {
+            var current = _selection;
             var result = SelectionActions.Execute(kind,
-                new SelectionPayload(_selection.Text, _selection.ImagePng), _settings, this);
+                new SelectionPayload(current.Text, () => SelectionImage.CropBitmap(_frame, current.Bounds, current.Polygon)),
+                _settings, this);
             SetStatus(result.Message);
             if (result.CloseSurface) Close();
         }
@@ -1043,8 +1248,18 @@ internal sealed class CaptureSurface : Form
             _resourcesDisposed = true;
             _captureCancellation.Cancel();
             _captureCancellation.Dispose();
+            _frameRawBgra = null;
             _framePng = null;
             _frame.Dispose();
+            _shadedFrame.Dispose();
+            _selectedBrush.Dispose();
+            _qrEdgePen.Dispose();
+            _qrBorderPen.Dispose();
+            _qrActivePen.Dispose();
+            _outlineOuterPen.Dispose();
+            _outlineInnerPen.Dispose();
+            _lassoPen.Dispose();
+            _buttonFont.Dispose();
         }
         base.Dispose(disposing);
     }

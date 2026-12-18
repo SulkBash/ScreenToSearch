@@ -2,7 +2,11 @@
 // Adapted from RapidAI / RapidOCR
 // https://github.com/RapidAI/RapidOCR/blob/92aec2c1234597fa9c3c270efd2600c83feecd8d/dotnet/RapidOcrOnnxCs/OcrLib/CrnnNet.cs
 
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -14,13 +18,14 @@ public sealed class TextRecognizer : IDisposable
 {
     private static readonly float[] MeanValues = [127.5F, 127.5F, 127.5F];
     private static readonly float[] NormValues = [1.0F / 127.5F, 1.0F / 127.5F, 1.0F / 127.5F];
+    private static readonly float[] NormLut = OcrUtils.BuildNormLut(MeanValues, NormValues);
     private const int CrnnDstHeight = 48;
-    //private const int CrnnDefaultWidth = 320; // matches PP-OCR rec_img_shape [3, 48, 320]
-    //private const int RecBatchNum = 6;
+    private const int RecBatchSize = 4;
+    private const float MaxBatchRatioSpread = 1.6f;
 
-    private InferenceSession _crnnNet;
-    private string[] _keys;
-    private string _inputName;
+    private InferenceSession _crnnNet = null!;
+    private string[] _keys = null!;
+    private string _inputName = "";
 
     public void InitModel(string path, string keysPath, SessionOptions op)
     {
@@ -118,97 +123,231 @@ public sealed class TextRecognizer : IDisposable
         ArgumentOutOfRangeException.ThrowIfZero(maxDegreeOfParallelism, nameof(maxDegreeOfParallelism));
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDegreeOfParallelism, -1, nameof(maxDegreeOfParallelism));
 
+        if (partImages.Length == 0)
+        {
+            return [];
+        }
+
+        if (partImages.Length == 1)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var single = GetTextLine(partImages[0], cancellationToken);
+            progress?.Report((1, 1));
+            return [single];
+        }
+
         if (maxDegreeOfParallelism != 1 && partImages.Length > 1)
         {
-            var textLinesP = new TextLine[partImages.Length];
+            // Longest-Processing-Time-First (LPT) parallel scheduling with batch-1 per worker:
+            // widest text lines start first so no single straggler holds up completion,
+            // zero right-padding waste, and zero intra-op thread-barrier overhead when session uses 1 thread.
+            int n = partImages.Length;
+            var order = new int[n];
+            var widths = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                order[i] = i;
+                widths[i] = partImages[i].Width / (float)Math.Max(1, partImages[i].Height);
+            }
+            Array.Sort(order, (a, b) => widths[b].CompareTo(widths[a]));
+
+            var textLinesP = new TextLine[n];
+            int nextIndex = -1;
+            int completed = 0;
+            object progressLock = new();
+            int workerCount = maxDegreeOfParallelism < 0
+                ? Math.Min(Environment.ProcessorCount, n)
+                : Math.Min(maxDegreeOfParallelism, n);
+
             var parallelOptions = new ParallelOptions
             {
-                MaxDegreeOfParallelism = maxDegreeOfParallelism,
+                MaxDegreeOfParallelism = workerCount,
                 CancellationToken = cancellationToken
             };
 
-            int completed = 0;
-            object progressLock = new();
-
             try
             {
-                // Each iteration writes its own slot, so the results need no synchronization and stay
-                // in detection order no matter which thread finishes when.
-                Parallel.For(0, partImages.Length, parallelOptions, i =>
+                Parallel.For(0, workerCount, parallelOptions, _ =>
                 {
-                    textLinesP[i] = GetTextLine(partImages[i], cancellationToken);
-
-                    if (progress is not null)
+                    while (true)
                     {
-                        lock (progressLock)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int slot = Interlocked.Increment(ref nextIndex);
+                        if (slot >= n) break;
+                        int originalIdx = order[slot];
+                        textLinesP[originalIdx] = GetTextLine(partImages[originalIdx], cancellationToken);
+                        if (progress is not null)
                         {
-                            progress.Report((++completed, partImages.Length));
+                            lock (progressLock)
+                            {
+                                progress.Report((++completed, n));
+                            }
                         }
                     }
                 });
             }
             catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
             {
-                // A degree of parallelism is a performance knob, so it must not change what a
-                // caller has to catch. Serially the first failing crop throws as itself; here
-                // Parallel.For would box it in an AggregateException, so unbox it and rethrow
-                // with its original stack intact. Later failures are dropped, which is what the
-                // serial path does too - it never reaches the crops after the first throw.
                 ExceptionDispatchInfo.Capture(ex.InnerExceptions[0]).Throw();
-                throw; // Unreachable: Throw() above does not return.
+                throw;
             }
 
             return textLinesP;
         }
 
-        var textLines = new TextLine[partImages.Length];
-        for (int i = 0; i < partImages.Length; i++)
+        // Serial path (maxDegreeOfParallelism == 1): width-sorted dynamic batching.
+        int countAll = partImages.Length;
+        var serialOrder = new int[countAll];
+        var ratios = new float[countAll];
+        for (int i = 0; i < countAll; i++)
+        {
+            serialOrder[i] = i;
+            ratios[i] = partImages[i].Width / (float)Math.Max(1, partImages[i].Height);
+        }
+        Array.Sort(serialOrder, (a, b) => ratios[a].CompareTo(ratios[b]));
+
+        var textLines = new TextLine[countAll];
+        int done = 0;
+        int idx = 0;
+        while (idx < countAll)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            textLines[i] = GetTextLine(partImages[i], cancellationToken);
-            progress?.Report((i + 1, partImages.Length));
+            float baseRatio = ratios[serialOrder[idx]];
+            int count = 1;
+            while (count < RecBatchSize && idx + count < countAll)
+            {
+                float nextRatio = ratios[serialOrder[idx + count]];
+                if (nextRatio > baseRatio * MaxBatchRatioSpread && nextRatio > 2.5f)
+                    break;
+                count++;
+            }
+            RecognizeBatch(partImages, serialOrder, idx, count, textLines, cancellationToken);
+            idx += count;
+            done += count;
+            progress?.Report((done, countAll));
         }
+
         return textLines;
     }
 
-    /// <summary>
-    ///
-    /// </summary>
-    /// <param name="partImage"></param>
-    /// <param name="cancellationToken">Observed between crops and, via <see cref="RunOptions.Terminate"/>, within each crop's own
-    /// inference. A caller abandoning a page stops inside the line being recognised rather than after it.</param>
-    /// <exception cref="OperationCanceledException">
-    /// <paramref name="cancellationToken"/> was cancelled before or during the inference.
-    /// </exception>
+    private void RecognizeBatch(SKBitmap[] partImages, int[] order, int start, int count,
+        TextLine[] output, CancellationToken cancellationToken)
+    {
+        if (count == 1)
+        {
+            int originalIdx = order[start];
+            output[originalIdx] = GetTextLine(partImages[originalIdx], cancellationToken);
+            return;
+        }
+
+        var sw = ValueStopwatch.StartNew();
+        Span<int> resizedWidths = stackalloc int[count];
+        int batchWidth = 1;
+        for (int b = 0; b < count; b++)
+        {
+            var img = partImages[order[start + b]];
+            float scale = CrnnDstHeight / (float)Math.Max(1, img.Height);
+            int w = Math.Max(1, (int)MathF.Ceiling(img.Width * scale));
+            resizedWidths[b] = w;
+            if (w > batchWidth) batchWidth = w;
+        }
+
+        int channelStride = CrnnDstHeight * batchWidth;
+        int sampleStride = 3 * channelStride;
+        int totalFloats = count * sampleStride;
+        float[] buffer = ArrayPool<float>.Shared.Rent(totalFloats);
+        try
+        {
+            // Zero-fill right-padded regions (0.0 corresponds to neutral 127.5 after normalization).
+            Array.Clear(buffer, 0, totalFloats);
+
+            for (int b = 0; b < count; b++)
+            {
+                var img = partImages[order[start + b]];
+                int w = resizedWidths[b];
+                Span<float> sampleSpan = buffer.AsSpan(b * sampleStride, sampleStride);
+                if (img.Width == w && img.Height == CrnnDstHeight)
+                {
+                    OcrUtils.FillNormalizedPlanar(img, sampleSpan, batchWidth, channelStride, NormLut);
+                }
+                else
+                {
+                    using var resized = img.Resize(new SKSizeI(w, CrnnDstHeight), OcrUtils.NetworkSampling);
+                    OcrUtils.FillNormalizedPlanar(resized, sampleSpan, batchWidth, channelStride, NormLut);
+                }
+            }
+
+            var inputTensor = new DenseTensor<float>(buffer.AsMemory(0, totalFloats), [count, 3, CrnnDstHeight, batchWidth]);
+            IReadOnlyCollection<NamedOnnxValue> inputs =
+            [
+                NamedOnnxValue.CreateFromTensor(_inputName, inputTensor)
+            ];
+
+            using var results = OrtRun.Run(_crnnNet, inputs, cancellationToken);
+            var outTensor = results[0].AsTensor<float>();
+            var dims = outTensor.Dimensions;
+            int timesteps = dims[1];
+            int vocabSize = dims[2];
+            ReadOnlySpan<float> outSpan = outTensor is DenseTensor<float> dense ? dense.Buffer.Span : outTensor.ToArray();
+            float elapsedMs = (float)sw.ElapsedMilliseconds;
+            int batchRowStride = timesteps * vocabSize;
+
+            for (int b = 0; b < count; b++)
+            {
+                float effectiveCols = Math.Max(1f, timesteps * (resizedWidths[b] / (float)batchWidth));
+                var tl = ScoreToTextLine(outSpan.Slice(b * batchRowStride, batchRowStride), timesteps, vocabSize, effectiveCols);
+                tl.Time = elapsedMs;
+                output[order[start + b]] = tl;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            System.Diagnostics.Debug.WriteLine(ex.Message + ex.StackTrace);
+            float elapsedMs = (float)sw.ElapsedMilliseconds;
+            for (int b = 0; b < count; b++)
+            {
+                output[order[start + b]] = new TextLine { Time = elapsedMs };
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(buffer);
+        }
+    }
+
     public TextLine GetTextLine(SKBitmap partImage, CancellationToken cancellationToken = default)
     {
         var sw = ValueStopwatch.StartNew();
-        float scale = CrnnDstHeight / (float)partImage.Height;
-        int dstWidth = (int)(partImage.Width * scale);
-
-        Tensor<float> inputTensors;
-        using (SKBitmap srcResize = partImage.Resize(new SKSizeI(dstWidth, CrnnDstHeight), OcrUtils.NetworkSampling))
-        {
-//#if DEBUG
-//            using (var fs = new FileStream($"Recognizer_{Guid.NewGuid()}.png", FileMode.Create))
-//            {
-//                srcResize.Encode(fs, SKEncodedImageFormat.Png, 100);
-//            }
-//#endif
-
-            inputTensors = OcrUtils.SubtractMeanNormalize(srcResize, MeanValues, NormValues);
-        }
-
-        IReadOnlyCollection<NamedOnnxValue> inputs =
-        [
-            NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
-        ];
-
+        float scale = CrnnDstHeight / (float)Math.Max(1, partImage.Height);
+        int dstWidth = Math.Max(1, (int)(partImage.Width * scale));
+        int channelStride = CrnnDstHeight * dstWidth;
+        int totalFloats = 3 * channelStride;
+        float[] buffer = ArrayPool<float>.Shared.Rent(totalFloats);
         try
         {
+            if (partImage.Width == dstWidth && partImage.Height == CrnnDstHeight)
+            {
+                OcrUtils.FillNormalizedPlanar(partImage, buffer.AsSpan(0, totalFloats), dstWidth, channelStride, NormLut);
+            }
+            else
+            {
+                using SKBitmap srcResize = partImage.Resize(new SKSizeI(dstWidth, CrnnDstHeight), OcrUtils.NetworkSampling);
+                OcrUtils.FillNormalizedPlanar(srcResize, buffer.AsSpan(0, totalFloats), dstWidth, channelStride, NormLut);
+            }
+
+            var inputTensors = new DenseTensor<float>(buffer.AsMemory(0, totalFloats), [1, 3, CrnnDstHeight, dstWidth]);
+            IReadOnlyCollection<NamedOnnxValue> inputs =
+            [
+                NamedOnnxValue.CreateFromTensor(_inputName, inputTensors)
+            ];
+
             using var results = OrtRun.Run(_crnnNet, inputs, cancellationToken);
-            var result = results[0];
-            var tl = ScoreToTextLine(result.AsTensor<float>());
+            var outTensor = results[0].AsTensor<float>();
+            var dims = outTensor.Dimensions;
+            int timesteps = dims[1];
+            int vocabSize = dims[2];
+            ReadOnlySpan<float> outSpan = outTensor is DenseTensor<float> dense ? dense.Buffer.Span : outTensor.ToArray();
+            var tl = ScoreToTextLine(outSpan, timesteps, vocabSize, timesteps);
             tl.Time = (float)sw.ElapsedMilliseconds;
             return tl;
         }
@@ -216,40 +355,29 @@ public sealed class TextRecognizer : IDisposable
         {
             System.Diagnostics.Debug.WriteLine(ex.Message + ex.StackTrace);
         }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(buffer);
+        }
 
         return new TextLine() { Time = (float)sw.ElapsedMilliseconds };
     }
 
-    private TextLine ScoreToTextLine(Tensor<float> srcData)
+    private TextLine ScoreToTextLine(ReadOnlySpan<float> span, int h, int w, float effectiveCols)
     {
-        var dimensions = srcData.Dimensions;
-        int h = dimensions[1];
-        int w = dimensions[2];
-
-        ReadOnlySpan<float> span = srcData is DenseTensor<float> dense ? dense.Buffer.Span : srcData.ToArray();
-
         int lastIndex = 0;
-        var scores = new List<float>();
-        var chars = new List<string>();
-        var cols = new List<int>();
+        var scores = new List<float>(Math.Min(h, 64));
+        var chars = new List<string>(Math.Min(h, 64));
+        var cols = new List<int>(Math.Min(h, 64));
+        int keysLength = _keys.Length;
+        int validCols = (int)MathF.Ceiling(effectiveCols);
+        if (validCols > h) validCols = h;
 
-        for (int i = 0; i < h; i++)
+        for (int i = 0; i < validCols; i++)
         {
-            int maxIndex = 0;
-            float maxValue = float.NegativeInfinity;
-            int offset = i * w;
+            int maxIndex = ArgMaxSimd(span.Slice(i * w, w), out float maxValue);
 
-            for (int j = 0; j < w; j++)
-            {
-                float v = span[offset + j];
-                if (v > maxValue)
-                {
-                    maxIndex = j;
-                    maxValue = v;
-                }
-            }
-
-            if (maxIndex > 0 && maxIndex < _keys.Length && !(i > 0 && maxIndex == lastIndex))
+            if (maxIndex > 0 && maxIndex < keysLength && !(i > 0 && maxIndex == lastIndex))
             {
                 scores.Add(maxValue);
                 chars.Add(_keys[maxIndex]);
@@ -265,8 +393,72 @@ public sealed class TextRecognizer : IDisposable
             CharScores = scores.ToArray(),
             CharCols = cols.ToArray(),
             ColCount = h,
-            LineTxtLen = h
+            LineTxtLen = effectiveCols
         };
+    }
+
+    /// <summary>
+    /// Vectorized argmax over the recognizer vocabulary (~6,600 classes per timestep).
+    /// Uses AVX2/SIMD lanes to find the winning block, then locates the exact lane.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ArgMaxSimd(ReadOnlySpan<float> row, out float maxValue)
+    {
+        int len = row.Length;
+        int vecSize = Vector<float>.Count;
+        int j = 0;
+        float bestVal = float.NegativeInfinity;
+        int bestIdx = 0;
+
+        if (Vector.IsHardwareAccelerated && len >= vecSize)
+        {
+            ref float baseRef = ref MemoryMarshal.GetReference(row);
+            var maxVec = new Vector<float>(float.NegativeInfinity);
+            int limit = len - vecSize;
+            for (; j <= limit; j += vecSize)
+            {
+                var v = Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref baseRef, j)));
+                maxVec = Vector.Max(maxVec, v);
+            }
+
+            // Reduce horizontal max across vector lanes
+            for (int lane = 0; lane < vecSize; lane++)
+            {
+                if (maxVec[lane] > bestVal) bestVal = maxVec[lane];
+            }
+
+            // Find the exact first index achieving bestVal (fast vectorized equality check)
+            var targetVec = new Vector<float>(bestVal);
+            for (int k = 0; k <= limit; k += vecSize)
+            {
+                var v = Unsafe.ReadUnaligned<Vector<float>>(ref Unsafe.As<float, byte>(ref Unsafe.Add(ref baseRef, k)));
+                if (Vector.EqualsAny(v, targetVec))
+                {
+                    for (int lane = 0; lane < vecSize; lane++)
+                    {
+                        if (Unsafe.Add(ref baseRef, k + lane) == bestVal)
+                        {
+                            bestIdx = k + lane;
+                            goto Tail;
+                        }
+                    }
+                }
+            }
+        }
+
+    Tail:
+        for (; j < len; j++)
+        {
+            float v = row[j];
+            if (v > bestVal)
+            {
+                bestVal = v;
+                bestIdx = j;
+            }
+        }
+
+        maxValue = bestVal;
+        return bestIdx;
     }
 
     public void Dispose()

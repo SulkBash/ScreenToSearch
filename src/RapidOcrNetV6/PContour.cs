@@ -34,95 +34,15 @@ namespace RapidOcrNet
     {
         private const int N_PIXEL_NEIGHBOR = 8;
 
-        /// <summary>
-        /// Give pixel neighborhood counter-clockwise ID's for easier access with findContour algorithm.
-        /// </summary>
-        private static void NeighborIdToIndex(int i, int j, int id, out int x, out int y)
-        {
-            switch (id)
-            {
-                case 0:
-                    x = i;
-                    y = j + 1;
-                    return;
-                case 1:
-                    x = i - 1;
-                    y = j + 1;
-                    return;
-                case 2:
-                    x = i - 1;
-                    y = j;
-                    return;
-                case 3:
-                    x = i - 1;
-                    y = j - 1;
-                    return;
-                case 4:
-                    x = i;
-                    y = j - 1;
-                    return;
-                case 5:
-                    x = i + 1;
-                    y = j - 1;
-                    return;
-                case 6:
-                    x = i + 1;
-                    y = j;
-                    return;
-                case 7:
-                    x = i + 1;
-                    y = j + 1;
-                    return;
-                default:
-                    throw new ArgumentOutOfRangeException($"Could not find position for id '{id}'. Value should be between 0 and 7 inclusive.", nameof(id));
-            }
-        }
+        private static ReadOnlySpan<sbyte> NeighborDi => [0, -1, -1, -1, 0, 1, 1, 1];
+        private static ReadOnlySpan<sbyte> NeighborDj => [1, 1, 0, -1, -1, -1, 0, 1];
+        // Indexed by (di + 1) * 3 + (dj + 1)
+        private static ReadOnlySpan<sbyte> OffsetToId => [3, 2, 1, 4, -1, 0, 5, 6, 7];
 
         private static int NeighborIndexToId(int i0, int j0, int i, int j)
         {
-            int di = i - i0;
-            int dj = j - j0;
-            if (di == 0 && dj == 1)
-            {
-                return 0;
-            }
-
-            if (di == -1 && dj == 1)
-            {
-                return 1;
-            }
-
-            if (di == -1 && dj == 0)
-            {
-                return 2;
-            }
-
-            if (di == -1 && dj == -1)
-            {
-                return 3;
-            }
-
-            if (di == 0 && dj == -1)
-            {
-                return 4;
-            }
-
-            if (di == 1 && dj == -1)
-            {
-                return 5;
-            }
-
-            if (di == 1 && dj == 0)
-            {
-                return 6;
-            }
-
-            if (di == 1 && dj == 1)
-            {
-                return 7;
-            }
-
-            return -1;
+            int idx = (i - i0 + 1) * 3 + (j - j0 + 1);
+            return (uint)idx < 9u ? OffsetToId[idx] : -1;
         }
 
         /// <summary>
@@ -131,11 +51,13 @@ namespace RapidOcrNet
         private static bool ccwNon0(ReadOnlySpan<int> F, int w, int h, int i0, int j0, int i, int j, int offset, out int x, out int y)
         {
             int id = NeighborIndexToId(i0, j0, i, j);
+            var diTable = NeighborDi;
+            var djTable = NeighborDj;
             for (int k = 0; k < N_PIXEL_NEIGHBOR; k++)
             {
-                int kk = (k + id + offset + N_PIXEL_NEIGHBOR * 2) % N_PIXEL_NEIGHBOR;
-
-                NeighborIdToIndex(i0, j0, kk, out int i1, out int j1);
+                int kk = (k + id + offset) & 7;
+                int i1 = i0 + diTable[kk];
+                int j1 = j0 + djTable[kk];
                 if (F[i1 * w + j1] != 0)
                 {
                     x = i1;
@@ -155,10 +77,13 @@ namespace RapidOcrNet
         private static bool cwNon0(ReadOnlySpan<int> F, int w, int h, int i0, int j0, int i, int j, int offset, out int x, out int y)
         {
             int id = NeighborIndexToId(i0, j0, i, j);
+            var diTable = NeighborDi;
+            var djTable = NeighborDj;
             for (int k = 0; k < N_PIXEL_NEIGHBOR; k++)
             {
-                int kk = (-k + id - offset + N_PIXEL_NEIGHBOR * 2) % N_PIXEL_NEIGHBOR;
-                NeighborIdToIndex(i0, j0, kk, out int i1, out int j1);
+                int kk = (id - offset - k) & 7;
+                int i1 = i0 + diTable[kk];
+                int j1 = j0 + djTable[kk];
                 if (F[i1 * w + j1] != 0)
                 {
                     x = i1;
@@ -180,7 +105,7 @@ namespace RapidOcrNet
             /// <summary>
             /// Vertices.
             /// </summary>
-            internal List<SKPoint> points;
+            internal List<SKPoint> points = null!;
 
             /// <summary>
             /// Unique ID, starts from 2.
@@ -330,23 +255,16 @@ namespace RapidOcrNet
 
                     contours.Add(B);
 
-                    var B0 = new Contour();
-                    foreach (var c in contours)
-                    {
-                        if (c.id == lnbd)
-                        {
-                            B0 = c;
-                            break;
-                        }
-                    }
-
-                    if (B0.isHole)
+                    // Contour IDs start at 2 and increment sequentially, so lookup is O(1).
+                    int b0Index = lnbd - 2;
+                    Contour? B0 = (uint)b0Index < (uint)contours.Count ? contours[b0Index] : null;
+                    if (B0 is not null && B0.isHole)
                     {
                         B.parent = B.isHole ? B0.parent : lnbd;
                     }
                     else
                     {
-                        B.parent = B.isHole ? lnbd : B0.parent;
+                        B.parent = B.isHole ? lnbd : (B0?.parent ?? 0);
                     }
 
                     // (3) From the starting point (i, j), follow the detected border:
@@ -435,49 +353,48 @@ namespace RapidOcrNet
             return contours;
         }
 
-        private static float PointDistanceToSegment(SKPoint p, SKPoint p0, SKPoint p1)
+        private static float PointDistanceToSegmentSq(SKPoint p, SKPoint p0, SKPoint p1)
         {
-            // https://stackoverflow.com/a/6853926
             float x = p.X;
             float y = p.Y;
             float x1 = p0.X;
             float y1 = p0.Y;
-            float x2 = p1.X;
-            float y2 = p1.Y;
-            float A = x - x1;
-            float B = y - y1;
-            float C = x2 - x1;
-            float D = y2 - y1;
-            float dot = A * C + B * D;
+            float C = p1.X - x1;
+            float D = p1.Y - y1;
             float len_sq = C * C + D * D;
-            float param = -1;
-            if (len_sq != 0)
+            float xx, yy;
+            if (len_sq != 0f)
             {
-                param = dot / len_sq;
+                float param = ((x - x1) * C + (y - y1) * D) / len_sq;
+                if (param <= 0f)
+                {
+                    xx = x1;
+                    yy = y1;
+                }
+                else if (param >= 1f)
+                {
+                    xx = p1.X;
+                    yy = p1.Y;
+                }
+                else
+                {
+                    xx = x1 + param * C;
+                    yy = y1 + param * D;
+                }
             }
-
-            float xx;
-            float yy;
-            if (param < 0)
+            else
             {
                 xx = x1;
                 yy = y1;
             }
-            else if (param > 1)
-            {
-                xx = x2;
-                yy = y2;
-            }
-            else
-            {
-                xx = x1 + param * C;
-                yy = y1 + param * D;
-            }
 
             float dx = x - xx;
             float dy = y - yy;
-            return MathF.Sqrt(dx * dx + dy * dy);
+            return dx * dx + dy * dy;
         }
+
+        private static float PointDistanceToSegment(SKPoint p, SKPoint p0, SKPoint p1) =>
+            MathF.Sqrt(PointDistanceToSegmentSq(p, p0, p1));
 
         /// <summary>
         /// Simplify contour by removing definitely extraneous vertices, without modifying shape of the contour.
@@ -486,7 +403,7 @@ namespace RapidOcrNet
         /// <returns>A simplified copy.</returns>
         public static ReadOnlySpan<SKPoint> ApproxPolySimple(ReadOnlySpan<SKPoint> polyline)
         {
-            float epsilon = 0.1f;
+            const float epsilonSq = 0.01f;
             if (polyline.Length <= 2)
             {
                 return polyline;
@@ -498,8 +415,7 @@ namespace RapidOcrNet
 
             for (int i = 1; i < polyline.Length - 1; i++)
             {
-                float d = PointDistanceToSegment(polyline[i], polyline[i - 1], polyline[i + 1]);
-                if (d > epsilon)
+                if (PointDistanceToSegmentSq(polyline[i], polyline[i - 1], polyline[i + 1]) > epsilonSq)
                 {
                     ret[p++] = polyline[i];
                 }
@@ -510,68 +426,50 @@ namespace RapidOcrNet
         }
 
         /// <summary>
-        /// Simplify contour using Douglas Peucker algorithm.
-        /// <para>
-        /// Implements David Douglas and Thomas Peucker, "Algorithms for the reduction of the number of points required to
-        /// represent a digitized line or its caricature",
-        /// The Canadian Cartographer 10(2), 112–122 (1973)
-        /// </para>
+        /// Simplify contour using Douglas Peucker algorithm without per-recursion array allocations.
         /// </summary>
-        /// <param name="polyline">The vertices.</param>
-        /// <param name="epsilon">Maximum allowed error.</param>
-        /// <returns>A simplified copy.</returns>
-        public static ReadOnlySpan<SKPoint> ApproxPolyDP(ReadOnlySpan<SKPoint> polyline, float epsilon)
+        public static SKPoint[] ApproxPolyDP(ReadOnlySpan<SKPoint> polyline, float epsilon)
         {
-            // https://en.wikipedia.org/wiki/Ramer–Douglas–Peucker_algorithm
-            // David Douglas & Thomas Peucker,
-            // "Algorithms for the reduction of the number of points required to
-            // represent a digitized line or its caricature",
-            // The Canadian Cartographer 10(2), 112–122 (1973)
-
             if (polyline.Length <= 2)
             {
-                return polyline;
+                return polyline.ToArray();
             }
 
-            var first = polyline[0];
-            var last = polyline[polyline.Length - 1];
+            var output = new List<SKPoint>(Math.Min(polyline.Length, 32));
+            output.Add(polyline[0]);
+            ApproxPolyDpCore(polyline, 0, polyline.Length - 1, epsilon * epsilon, output);
+            output.Add(polyline[polyline.Length - 1]);
+            return output.ToArray();
+        }
 
-            float dmax = 0;
-            int argmax = -1;
-            for (int i = 1; i < polyline.Length - 1; i++)
+        private static void ApproxPolyDpCore(ReadOnlySpan<SKPoint> polyline, int start, int end, float epsilonSq, List<SKPoint> output)
+        {
+            if (end - start <= 1)
             {
-                float d = PointDistanceToSegment(polyline[i], first, last);
-                if (d > dmax)
+                return;
+            }
+
+            var first = polyline[start];
+            var last = polyline[end];
+
+            float dmaxSq = 0f;
+            int argmax = -1;
+            for (int i = start + 1; i < end; i++)
+            {
+                float dSq = PointDistanceToSegmentSq(polyline[i], first, last);
+                if (dSq > dmaxSq)
                 {
-                    dmax = d;
+                    dmaxSq = dSq;
                     argmax = i;
                 }
             }
 
-            int p = 0;
-            Span<SKPoint> ret = new SKPoint[polyline.Length];
-
-            if (dmax > epsilon)
+            if (dmaxSq > epsilonSq && argmax > start)
             {
-                ReadOnlySpan<SKPoint> L = ApproxPolyDP(polyline.Slice(0, argmax + 1), epsilon);
-                foreach (var l in L.Slice(0, L.Length - 1))
-                {
-                    ret[p++] = l;
-                }
-
-                ReadOnlySpan<SKPoint> R = ApproxPolyDP(polyline.Slice(argmax), epsilon);
-                foreach (var r in R)
-                {
-                    ret[p++] = r;
-                }
+                ApproxPolyDpCore(polyline, start, argmax, epsilonSq, output);
+                output.Add(polyline[argmax]);
+                ApproxPolyDpCore(polyline, argmax, end, epsilonSq, output);
             }
-            else
-            {
-                ret[p++] = first;
-                ret[p++] = last;
-            }
-
-            return ret.Slice(0, p);
         }
     }
 }

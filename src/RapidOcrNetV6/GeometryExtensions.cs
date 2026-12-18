@@ -38,7 +38,8 @@ namespace RapidOcrNet
         }
 
         /// <summary>
-        /// Algorithm to find the convex hull of the set of points with time complexity O(n log n).
+        /// Algorithm to find the convex hull of the set of points with time complexity O(n log n)
+        /// using Andrew's monotone chain (zero LINQ allocations).
         /// </summary>
         public static IReadOnlyCollection<SKPoint> GrahamScan(SKPoint[] points)
         {
@@ -53,65 +54,66 @@ namespace RapidOcrNet
                 return points;
             }
 
-            Array.Sort(points, PdfPointXYComparer.Instance);
+            var hull = ComputeConvexHull(points, out int hullCount);
+            var result = new SKPoint[hullCount];
+            Array.Copy(hull, result, hullCount);
+            ArrayPool<SKPoint>.Shared.Return(hull);
+            return result;
+        }
 
-            var P0 = points[0];
-            var groups = points.Skip(1)
-                .GroupBy(p => polarAngle(P0, p))
-                .OrderBy(g => g.Key)
-                .ToArray();
+        private static SKPoint[] ComputeConvexHull(ReadOnlySpan<SKPoint> points, out int hullCount)
+        {
+            int n = points.Length;
+            var sorted = ArrayPool<SKPoint>.Shared.Rent(n);
+            points.CopyTo(sorted);
+            Array.Sort(sorted, 0, n, PdfPointXYComparer.Instance);
 
-            var sortedPoints = ArrayPool<SKPoint>.Shared.Rent(groups.Length);
-
-            try
+            // Deduplicate in-place.
+            int unique = 1;
+            for (int i = 1; i < n; i++)
             {
-                for (int i = 0; i < groups.Length; i++)
+                if (sorted[i].X != sorted[unique - 1].X || sorted[i].Y != sorted[unique - 1].Y)
                 {
-                    var group = groups[i];
-                    if (group.Count() == 1)
-                    {
-                        sortedPoints[i] = group.First();
-                    }
-                    else
-                    {
-                        // if more than one point has the same angle,
-                        // remove all but the one that is farthest from P0
-                        sortedPoints[i] = group.MaxBy(p =>
-                        {
-                            float dx = p.X - P0.X;
-                            float dy = p.Y - P0.Y;
-                            return dx * dx + dy * dy;
-                        });
-                    }
+                    sorted[unique++] = sorted[i];
                 }
-
-                if (groups.Length < 2)
-                {
-                    return [P0, sortedPoints[0]];
-                }
-
-                var stack = new Stack<SKPoint>();
-                stack.Push(P0);
-                stack.Push(sortedPoints[0]);
-                stack.Push(sortedPoints[1]);
-
-                for (int i = 2; i < groups.Length; i++)
-                {
-                    var point = sortedPoints[i];
-                    while (stack.Count > 1 && !ccw(stack.ElementAt(1), stack.Peek(), in point))
-                    {
-                        stack.Pop();
-                    }
-
-                    stack.Push(point);
-                }
-
-                return stack;
             }
-            finally
+
+            var hull = ArrayPool<SKPoint>.Shared.Rent(Math.Max(unique * 2, 4));
+            if (unique <= 2)
             {
-                ArrayPool<SKPoint>.Shared.Return(sortedPoints);
+                Array.Copy(sorted, hull, unique);
+                ArrayPool<SKPoint>.Shared.Return(sorted);
+                hullCount = unique;
+                return hull;
             }
+
+            int k = 0;
+            // Lower hull
+            for (int i = 0; i < unique; i++)
+            {
+                SKPoint p = sorted[i];
+                while (k >= 2 && !ccw(in hull[k - 2], in hull[k - 1], in p))
+                {
+                    k--;
+                }
+                hull[k++] = p;
+            }
+
+            // Upper hull
+            int t = k + 1;
+            for (int i = unique - 2; i >= 0; i--)
+            {
+                SKPoint p = sorted[i];
+                while (k >= t && !ccw(in hull[k - 2], in hull[k - 1], in p))
+                {
+                    k--;
+                }
+                hull[k++] = p;
+            }
+
+            ArrayPool<SKPoint>.Shared.Return(sorted);
+            hullCount = k - 1; // Last point repeats first
+            return hull;
         }
 
         /// <summary>
@@ -126,7 +128,20 @@ namespace RapidOcrNet
                 throw new ArgumentException("MinimumAreaRectangle(): points cannot be null and must contain at least one point.", nameof(points));
             }
 
-            return ParametricPerpendicularProjection(GrahamScan(points.Distinct().ToArray()).ToArray());
+            if (points.Length < 3)
+            {
+                return ParametricPerpendicularProjection(points);
+            }
+
+            var hull = ComputeConvexHull(points, out int hullCount);
+            try
+            {
+                return ParametricPerpendicularProjection(hull.AsSpan(0, hullCount));
+            }
+            finally
+            {
+                ArrayPool<SKPoint>.Shared.Return(hull);
+            }
         }
 
         /// <summary>

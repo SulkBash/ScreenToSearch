@@ -22,25 +22,60 @@ internal static class SelectionImage
         return Rectangle.Intersect(new Rectangle(Point.Empty, imageSize), bounds);
     }
 
-    public static byte[] Crop(Bitmap source, Rectangle bounds, IReadOnlyList<Point>? lasso = null,
+    public static Bitmap CropBitmap(Bitmap source, Rectangle bounds, IReadOnlyList<Point>? lasso = null,
         bool whiteOutside = false)
     {
         bounds = Rectangle.Intersect(new Rectangle(Point.Empty, source.Size), bounds);
         if (bounds.Width < 1 || bounds.Height < 1) throw new ArgumentException("Selection has no pixels.");
-        using var cropped = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(cropped))
+        var format = lasso is { Count: >= 3 } && !whiteOutside
+            ? PixelFormat.Format32bppArgb : PixelFormat.Format32bppRgb;
+        var cropped = new Bitmap(bounds.Width, bounds.Height, format);
+        using var graphics = Graphics.FromImage(cropped);
+        if (lasso is { Count: >= 3 })
         {
             graphics.Clear(whiteOutside ? Color.White : Color.Transparent);
             graphics.CompositingMode = CompositingMode.SourceOver;
-            if (lasso is { Count: >= 3 })
-            {
-                using var path = new GraphicsPath();
-                path.AddPolygon(lasso.Select(p => new Point(p.X - bounds.X, p.Y - bounds.Y)).ToArray());
-                graphics.SetClip(path);
-            }
-            graphics.DrawImage(source, new Rectangle(0, 0, bounds.Width, bounds.Height),
-                bounds, GraphicsUnit.Pixel);
+            using var path = new GraphicsPath();
+            var shifted = new Point[lasso.Count];
+            for (var i = 0; i < lasso.Count; i++)
+                shifted[i] = new Point(lasso[i].X - bounds.X, lasso[i].Y - bounds.Y);
+            path.AddPolygon(shifted);
+            graphics.SetClip(path);
         }
+        else
+        {
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+        }
+        graphics.DrawImage(source, new Rectangle(0, 0, bounds.Width, bounds.Height),
+            bounds, GraphicsUnit.Pixel);
+        return cropped;
+    }
+
+    public static (byte[] Bgra, int Width, int Height, int Stride) CropRawBgra(Bitmap source, Rectangle bounds,
+        IReadOnlyList<Point>? lasso = null, bool whiteOutside = false)
+    {
+        using var cropped = CropBitmap(source, bounds, lasso, whiteOutside);
+        var width = cropped.Width;
+        var height = cropped.Height;
+        var stride = width * 4;
+        var raw = new byte[height * stride];
+        var data = cropped.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            if (data.Stride == stride)
+                System.Runtime.InteropServices.Marshal.Copy(data.Scan0, raw, 0, raw.Length);
+            else
+                for (var y = 0; y < height; y++)
+                    System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + y * data.Stride, raw, y * stride, stride);
+        }
+        finally { cropped.UnlockBits(data); }
+        return (raw, width, height, stride);
+    }
+
+    public static byte[] Crop(Bitmap source, Rectangle bounds, IReadOnlyList<Point>? lasso = null,
+        bool whiteOutside = false)
+    {
+        using var cropped = CropBitmap(source, bounds, lasso, whiteOutside);
         using var stream = new MemoryStream();
         cropped.Save(stream, ImageFormat.Png);
         return stream.ToArray();

@@ -46,7 +46,117 @@ struct OCRWord: Decodable {
     }
 }
 
+private struct WorkerResponse: Decodable {
+    let words: [OCRWord]?
+    let error: String?
+}
+
+/// Keeps the Python/ONNX helper warm across captures so warm requests skip the 2-4 s cold start,
+/// while the helper exits on its own after 60 s of inactivity to reclaim all model memory.
+private final class PersistentOcrWorker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var stdoutHandle: FileHandle?
+    private var readBuffer = Data()
+
+    func recognize(imagePath: String) throws -> [OCRWord] {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            return try sendRequest(imagePath: imagePath)
+        } catch {
+            // If the worker exited on its idle timeout between captures, restart once cleanly.
+            stopLocked()
+            return try sendRequest(imagePath: imagePath)
+        }
+    }
+
+    private func sendRequest(imagePath: String) throws -> [OCRWord] {
+        try ensureStartedLocked()
+        guard let stdin = stdinHandle, let stdout = stdoutHandle else {
+            throw NSError(domain: "ScreenToSearch", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "OCR worker pipes unavailable."])
+        }
+        guard let request = (imagePath + "\n").data(using: .utf8) else {
+            throw NSError(domain: "ScreenToSearch", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Invalid image path."])
+        }
+        try stdin.write(contentsOf: request)
+        guard let line = readLineLocked(from: stdout) else {
+            throw NSError(domain: "ScreenToSearch", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "OCR worker exited unexpectedly."])
+        }
+        let response = try JSONDecoder().decode(WorkerResponse.self, from: line)
+        if let message = response.error {
+            throw NSError(domain: "ScreenToSearch", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        return response.words ?? []
+    }
+
+    private func ensureStartedLocked() throws {
+        if let existing = process, existing.isRunning {
+            return
+        }
+        stopLocked()
+        let proc = Process()
+        let packaged = OCRBridge.resources.appendingPathComponent("OcrHelper/OcrHelper")
+        if FileManager.default.isExecutableFile(atPath: packaged.path) {
+            proc.executableURL = packaged
+            proc.arguments = ["--serve"]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            let python = ProcessInfo.processInfo.environment["SCREEN_TO_SEARCH_PYTHON"] ?? "python3"
+            proc.arguments = [python, OCRBridge.resources.appendingPathComponent("ocr_helper.py").path, "--serve"]
+        }
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+        environment["SCREEN_TO_SEARCH_MODEL_DIR"] = OCRBridge.resources.appendingPathComponent("models/v6").path
+        proc.environment = environment
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        process = proc
+        stdinHandle = inPipe.fileHandleForWriting
+        stdoutHandle = outPipe.fileHandleForReading
+        readBuffer.removeAll(keepingCapacity: true)
+    }
+
+    private func readLineLocked(from handle: FileHandle) -> Data? {
+        while true {
+            if let newline = readBuffer.firstIndex(of: 0x0A) {
+                let line = readBuffer.subdata(in: readBuffer.startIndex..<newline)
+                readBuffer.removeSubrange(readBuffer.startIndex...newline)
+                return line
+            }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                return nil
+            }
+            readBuffer.append(chunk)
+        }
+    }
+
+    private func stopLocked() {
+        try? stdinHandle?.close()
+        try? stdoutHandle?.close()
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+        stdinHandle = nil
+        stdoutHandle = nil
+        readBuffer.removeAll(keepingCapacity: false)
+    }
+}
+
 enum OCRBridge {
+    private static let worker = PersistentOcrWorker()
+
     static var resources: URL {
         if let path = ProcessInfo.processInfo.environment["SCREEN_TO_SEARCH_RESOURCE_DIR"] {
             return URL(fileURLWithPath: path, isDirectory: true)
@@ -55,41 +165,16 @@ enum OCRBridge {
     }
 
     static func recognize(_ image: CGImage) throws -> [OCRWord] {
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        // Uncompressed BMP is 10-20x faster to write than PNG for 5K Retina captures and cv2 reads it directly.
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bmp")
         defer { try? FileManager.default.removeItem(at: temp) }
         let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+        guard let encoded = bitmap.representation(using: .bmp, properties: [:])
+                ?? bitmap.representation(using: .png, properties: [:]) else {
             throw NSError(domain: "ScreenToSearch", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Could not encode screenshot."])
         }
-        try png.write(to: temp)
-        let process = Process()
-        let packaged = resources.appendingPathComponent("OcrHelper/OcrHelper")
-        if FileManager.default.isExecutableFile(atPath: packaged.path) {
-            process.executableURL = packaged
-            process.arguments = [temp.path]
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            let python = ProcessInfo.processInfo.environment["SCREEN_TO_SEARCH_PYTHON"] ?? "python3"
-            process.arguments = [python, resources.appendingPathComponent("ocr_helper.py").path, temp.path]
-        }
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
-        environment["SCREEN_TO_SEARCH_MODEL_DIR"] = resources.appendingPathComponent("models/v6").path
-        process.environment = environment
-        let output = Pipe()
-        let errors = Pipe()
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let detail = String(data: errorData, encoding: .utf8) ?? "OCR failed."
-            throw NSError(domain: "ScreenToSearch", code: Int(process.terminationStatus),
-                          userInfo: [NSLocalizedDescriptionKey: detail])
-        }
-        return try JSONDecoder().decode([OCRWord].self, from: data)
+        try encoded.write(to: temp)
+        return try worker.recognize(imagePath: temp.path)
     }
 }

@@ -15,20 +15,48 @@ internal sealed class RawKeyboardListener : NativeWindow, IDisposable
     private const ushort RiKeyBreak = 0x0001;
     private const uint RidevInputSink = 0x00000100;
     private const uint RidevRemove = 0x00000001;
+
+    private static readonly uint HeaderSize = (uint)Marshal.SizeOf<RawInputHeader>();
+    private static readonly uint RawInputSize = (uint)Marshal.SizeOf<RawInput>();
+    private static readonly uint DeviceSize = (uint)Marshal.SizeOf<RawInputDevice>();
+    private static readonly int FlagsOffset = (int)HeaderSize + 2;
+    private static readonly int VKeyOffset = (int)HeaderSize + 6;
+
     private readonly Action<uint, bool> _keyChanged;
     private bool _registered;
     private IntPtr _buffer;
     private uint _bufferSize;
 
-    public RawKeyboardListener(Action<uint, bool> keyChanged)
+    public RawKeyboardListener(Action<uint, bool> keyChanged, bool startEnabled = true)
     {
         _keyChanged = keyChanged;
+        _bufferSize = Math.Max(64u, RawInputSize);
+        _buffer = Marshal.AllocHGlobal((int)_bufferSize);
         CreateHandle(new CreateParams
         {
             Caption = "Screen to Search keyboard listener",
             Style = unchecked((int)0x80000000), // WS_POPUP, initially hidden
             ExStyle = 0x00000080 // WS_EX_TOOLWINDOW
         });
+        if (startEnabled && !TryRegister())
+        {
+            var error = Marshal.GetLastWin32Error();
+            DestroyHandle();
+            Marshal.FreeHGlobal(_buffer);
+            _buffer = IntPtr.Zero;
+            throw new Win32Exception(error, "Could not register background keyboard input.");
+        }
+    }
+
+    public void SetEnabled(bool enabled)
+    {
+        if (enabled == _registered) return;
+        if (enabled) TryRegister();
+        else Unregister();
+    }
+
+    private bool TryRegister()
+    {
         var device = new RawInputDevice
         {
             UsagePage = 0x01,
@@ -36,39 +64,58 @@ internal sealed class RawKeyboardListener : NativeWindow, IDisposable
             Flags = RidevInputSink,
             Target = Handle
         };
-        if (!RegisterRawInputDevices([device], 1, (uint)Marshal.SizeOf<RawInputDevice>()))
-        {
-            var error = Marshal.GetLastWin32Error();
-            DestroyHandle();
-            throw new Win32Exception(error, "Could not register background keyboard input.");
-        }
+        if (!RegisterRawInputDevices([device], 1, DeviceSize))
+            return false;
         _registered = true;
+        return true;
+    }
+
+    private void Unregister()
+    {
+        if (!_registered) return;
+        var device = new RawInputDevice
+        {
+            UsagePage = 0x01,
+            Usage = 0x06,
+            Flags = RidevRemove,
+            Target = IntPtr.Zero
+        };
+        RegisterRawInputDevices([device], 1, DeviceSize);
+        _registered = false;
     }
 
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == WmInput)
         {
-            var size = 0u;
-            var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
-            if (GetRawInputData(message.LParam, RidInput, IntPtr.Zero, ref size, headerSize) == 0 &&
-                size >= Marshal.SizeOf<RawInput>())
+            // Single P/Invoke fast path into our preallocated buffer (no second query or PtrToStructure boxing).
+            var size = _bufferSize;
+            var received = GetRawInputData(message.LParam, RidInput, _buffer, ref size, HeaderSize);
+            if (received == uint.MaxValue)
             {
-                if (size > _bufferSize)
+                var needed = 0u;
+                if (GetRawInputData(message.LParam, RidInput, IntPtr.Zero, ref needed, HeaderSize) == 0 && needed > _bufferSize)
                 {
-                    var buffer = Marshal.AllocHGlobal(checked((int)size));
+                    var next = Marshal.AllocHGlobal(checked((int)needed));
                     Marshal.FreeHGlobal(_buffer);
-                    _buffer = buffer;
-                    _bufferSize = size;
+                    _buffer = next;
+                    _bufferSize = needed;
+                    size = needed;
+                    received = GetRawInputData(message.LParam, RidInput, _buffer, ref size, HeaderSize);
                 }
-                var received = GetRawInputData(message.LParam, RidInput, _buffer, ref size, headerSize);
-                if (received != uint.MaxValue && received >= Marshal.SizeOf<RawInput>()
-                    && received <= _bufferSize)
+            }
+
+            if (received != uint.MaxValue && received >= RawInputSize)
+            {
+                var type = (uint)Marshal.ReadInt32(_buffer, 0);
+                if (type == RimTypeKeyboard)
                 {
-                    var input = Marshal.PtrToStructure<RawInput>(_buffer);
-                    if (input.Header.Type == RimTypeKeyboard && input.Keyboard.VirtualKey != 0xFF)
-                        _keyChanged(input.Keyboard.VirtualKey,
-                            (input.Keyboard.Flags & RiKeyBreak) == 0);
+                    var vKey = (ushort)Marshal.ReadInt16(_buffer, VKeyOffset);
+                    if (vKey != 0xFF)
+                    {
+                        var flags = (ushort)Marshal.ReadInt16(_buffer, FlagsOffset);
+                        _keyChanged(vKey, (flags & RiKeyBreak) == 0);
+                    }
                 }
             }
         }
@@ -77,22 +124,14 @@ internal sealed class RawKeyboardListener : NativeWindow, IDisposable
 
     public void Dispose()
     {
-        if (_registered)
-        {
-            var device = new RawInputDevice
-            {
-                UsagePage = 0x01,
-                Usage = 0x06,
-                Flags = RidevRemove,
-                Target = IntPtr.Zero
-            };
-            RegisterRawInputDevices([device], 1, (uint)Marshal.SizeOf<RawInputDevice>());
-            _registered = false;
-        }
+        Unregister();
         DestroyHandle();
-        Marshal.FreeHGlobal(_buffer);
-        _buffer = IntPtr.Zero;
-        _bufferSize = 0;
+        if (_buffer != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(_buffer);
+            _buffer = IntPtr.Zero;
+            _bufferSize = 0;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

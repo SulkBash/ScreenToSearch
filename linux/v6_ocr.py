@@ -42,6 +42,7 @@ def _create_engine():
     root = model_dir()
     if not available():
         raise RuntimeError("Install rapidocr and onnxruntime, and keep the PP-OCRv6 models with the app.")
+    cores = max(1, min(8, (os.cpu_count() or 2) // 2))
     runtime = RapidOCR(params={
         "Global.use_cls": False,
         "Global.return_word_box": True,
@@ -54,14 +55,22 @@ def _create_engine():
     options = SessionOptions()
     options.enable_cpu_mem_arena = False
     options.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.intra_op_num_threads = cores
+    options.inter_op_num_threads = 1
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-    # RapidOCR supports supplied ONNX sessions; allow their opaque objects in its config.
+    # RapidOCR supports supplied ONNX sessions; allow their opaque objects in its config
+    # and rebind live component sessions so default sessions are released immediately.
     with flag_override(runtime.cfg, "allow_objects", True):
-        for section, name in (("Det", "PP-OCRv6_det_small.onnx"),
-                              ("Rec", "PP-OCRv6_rec_small.onnx")):
-            runtime.cfg[section].session = InferenceSession(
+        for section, attr, name in (("Det", "text_det", "PP-OCRv6_det_small.onnx"),
+                                    ("Rec", "text_rec", "PP-OCRv6_rec_small.onnx")):
+            session = InferenceSession(
                 str(root / name), sess_options=options, providers=["CPUExecutionProvider"])
+            runtime.cfg[section].session = session
+            component = getattr(runtime, attr, None)
+            wrapper = getattr(component, "session", None)
+            if wrapper is not None and hasattr(wrapper, "session"):
+                wrapper.session = session
     return runtime
 
 

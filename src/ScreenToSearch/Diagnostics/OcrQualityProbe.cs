@@ -15,7 +15,10 @@ internal static class OcrQualityProbe
             var timer = Stopwatch.StartNew();
             var screen = await new ScreenOcrPipeline().RecognizeAsync(image);
             result["screen"] = new { words = screen.Lines.Sum(line => line.Words.Count),
-                milliseconds = timer.ElapsedMilliseconds, text = screen.Text };
+                milliseconds = timer.ElapsedMilliseconds,
+                dbNetMilliseconds = NeuralOcrService.LastDbNetMs,
+                detectMilliseconds = NeuralOcrService.LastDetectMs,
+                text = screen.Text };
             result["textGroups"] = TextLayout.Build(OcrSelection.Flatten(screen))
                 .Select(group => new { group.Text, group.Bounds }).ToArray();
             result["wordBoxes"] = OcrSelection.Flatten(screen)

@@ -1,23 +1,22 @@
 using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
-using System.Windows;
-using System.Windows.Threading;
+using System.Reflection;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
 namespace screen_to_search;
 
-internal sealed class ResidentHost : IDisposable
+internal sealed class ResidentHost : Forms.ApplicationContext
 {
     public const string PipeName = "CircleToSearchForWindows.Singleton.5f238b73";
 
-    private readonly App _app;
     private readonly AppSettings _settings;
+    private readonly SynchronizationContext _uiContext;
     private MainWindow? _settingsWindow;
     private readonly KeyboardHook _hook;
     private readonly RawKeyboardListener? _rawKeyboard;
-    private readonly DispatcherTimer _holdTimer;
+    private readonly Forms.Timer _holdTimer;
     private readonly MonitorCaptureService _capture = new();
     private readonly CancellationTokenSource _pipeCancellation = new();
     private readonly Forms.NotifyIcon _tray;
@@ -28,27 +27,27 @@ internal sealed class ResidentHost : IDisposable
     private bool _restoreSettingsAfterSurface;
     private bool _disposed;
 
-    public ResidentHost(App app, AppSettings settings)
+    public ResidentHost(AppSettings settings)
     {
-        _app = app;
         _settings = settings;
-        _holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ClampThreshold()) };
+        _uiContext = SynchronizationContext.Current ?? new Forms.WindowsFormsSynchronizationContext();
+        _holdTimer = new Forms.Timer { Interval = ClampThreshold() };
         _holdTimer.Tick += HoldTimerTick;
         _hook = new KeyboardHook(settings.Shortcut);
         _hook.Pressed += () =>
         {
-            _holdTimer.Interval = TimeSpan.FromMilliseconds(ClampThreshold());
+            _holdTimer.Interval = ClampThreshold();
             _holdTimer.Start();
         };
         _hook.Released += () => _holdTimer.Stop();
-        try { _rawKeyboard = new RawKeyboardListener(_hook.OnRawKey); }
+        try { _rawKeyboard = new RawKeyboardListener(_hook.OnRawKey, settings.Shortcut.IsEnabled); }
         catch (System.ComponentModel.Win32Exception) { /* The primary hook still works. */ }
 
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open Screen to Search", null, (_, _) => OpenSurface());
         menu.Items.Add("Settings", null, (_, _) => ShowSettings());
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => _app.Shutdown());
+        menu.Items.Add("Exit", null, (_, _) => ExitThread());
         _trayIcon = CreateTrayIcon();
         _tray = new Forms.NotifyIcon
         {
@@ -73,14 +72,31 @@ internal sealed class ResidentHost : IDisposable
 
     private int ClampThreshold() => Math.Clamp(_settings.HoldMilliseconds, 200, 1000);
 
-    private static Icon CreateTrayIcon()
+    private void PostToUi(Action action)
     {
-        var resource = System.Windows.Application.GetResourceStream(
-            new Uri("pack://application:,,,/ScreenToSearch;component/Assets/ScreenToSearch.ico"))
+        if (_disposed) return;
+        _uiContext.Post(_ =>
+        {
+            if (!_disposed) action();
+        }, null);
+    }
+
+    internal static Icon CreateTrayIcon()
+    {
+        using var stream = Assembly.GetExecutingAssembly()
+            .GetManifestResourceStream("ScreenToSearch.Assets.ScreenToSearch.ico")
             ?? throw new FileNotFoundException("The application icon is missing.");
-        using var stream = resource.Stream;
         using var icon = new Icon(stream);
         return (Icon)icon.Clone();
+    }
+
+    internal static Image? LoadLogoImage()
+    {
+        using var stream = Assembly.GetExecutingAssembly()
+            .GetManifestResourceStream("ScreenToSearch.Assets.ScreenToSearch.png");
+        if (stream is null) return null;
+        using var img = Image.FromStream(stream);
+        return new Bitmap(img);
     }
 
     private void HoldTimerTick(object? sender, EventArgs e)
@@ -95,17 +111,18 @@ internal sealed class ResidentHost : IDisposable
     {
         _holdTimer.Stop();
         _hook.SetShortcut(_settings.Shortcut);
+        _rawKeyboard?.SetEnabled(_settings.Shortcut.IsEnabled);
     }
 
     public void ShowSettings()
     {
         if (_disposed) return;
-        if (_settingsWindow is null)
+        if (_settingsWindow is null || _settingsWindow.IsDisposed)
         {
             _settingsWindow = new MainWindow(_settings);
-            _settingsWindow.Closing += (_, e) =>
+            _settingsWindow.FormClosing += (_, e) =>
             {
-                if (_disposed) return;
+                if (_disposed || e.CloseReason != Forms.CloseReason.UserClosing) return;
                 e.Cancel = true;
                 _settingsWindow.Hide();
             };
@@ -114,10 +131,11 @@ internal sealed class ResidentHost : IDisposable
             {
                 _holdTimer.Stop();
                 _hook.SetShortcut(recording ? ShortcutBinding.Disabled : _settings.Shortcut);
+                _rawKeyboard?.SetEnabled(!recording && _settings.Shortcut.IsEnabled);
             };
         }
-        if (_settingsWindow.WindowState == WindowState.Minimized)
-            _settingsWindow.WindowState = WindowState.Normal;
+        if (_settingsWindow.WindowState == Forms.FormWindowState.Minimized)
+            _settingsWindow.WindowState = Forms.FormWindowState.Normal;
         _settingsWindow.Show();
         _settingsWindow.Activate();
     }
@@ -133,7 +151,7 @@ internal sealed class ResidentHost : IDisposable
         }
 
         _openingSurface = true;
-        _restoreSettingsAfterSurface = _settingsWindow?.IsVisible == true;
+        _restoreSettingsAfterSurface = _settingsWindow is { IsDisposed: false, Visible: true };
         if (_restoreSettingsAfterSurface) _settingsWindow!.Hide();
         try
         {
@@ -141,7 +159,17 @@ internal sealed class ResidentHost : IDisposable
             var cursor = Forms.Cursor.Position;
             var monitors = _capture.GetMonitors()
                 .OrderByDescending(monitor => monitor.PixelBounds.Contains(cursor)).ToArray();
-            var frames = monitors.Select(_capture.Capture).ToArray(); // Capture every monitor before overlays appear.
+            // Capture every monitor before overlays appear (in parallel on multi-monitor setups).
+            MonitorFrame[] frames;
+            if (monitors.Length <= 1)
+            {
+                frames = monitors.Select(_capture.Capture).ToArray();
+            }
+            else
+            {
+                frames = new MonitorFrame[monitors.Length];
+                Parallel.For(0, monitors.Length, i => frames[i] = _capture.Capture(monitors[i]));
+            }
             foreach (var frame in frames)
             {
                 var surface = new CaptureSurface(frame, _settings);
@@ -188,7 +216,7 @@ internal sealed class ResidentHost : IDisposable
                 await pipe.WaitForConnectionAsync(_pipeCancellation.Token);
                 using var reader = new StreamReader(pipe);
                 if (await reader.ReadLineAsync(_pipeCancellation.Token) == "SHOW_SETTINGS")
-                    _ = _app.Dispatcher.BeginInvoke(ShowSettings);
+                    PostToUi(ShowSettings);
             }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
@@ -212,11 +240,11 @@ internal sealed class ResidentHost : IDisposable
     private void PowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Resume)
-            _app.Dispatcher.BeginInvoke(ResetAfterDesktopChange);
+            PostToUi(ResetAfterDesktopChange);
     }
 
     private void DisplaySettingsChanged(object? sender, EventArgs e) =>
-        _app.Dispatcher.BeginInvoke(ResetAfterDesktopChange);
+        PostToUi(ResetAfterDesktopChange);
 
     private void ResetAfterDesktopChange()
     {
@@ -225,23 +253,30 @@ internal sealed class ResidentHost : IDisposable
         CloseSurfaces();
     }
 
-    public void Dispose()
+    protected override void Dispose(bool disposing)
     {
-        if (_disposed) return;
-        _disposed = true;
-        SystemEvents.PowerModeChanged -= PowerModeChanged;
-        SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged;
-        _pipeCancellation.Cancel();
-        _holdTimer.Stop();
-        _hook.Dispose();
-        _rawKeyboard?.Dispose();
-        CloseSurfaces();
-        _tray.Visible = false;
-        _tray.ContextMenuStrip?.Dispose();
-        _tray.Dispose();
-        _trayIcon.Dispose();
-        _settingsWindow?.Close();
-        _pipeCancellation.Dispose();
+        if (disposing && !_disposed)
+        {
+            _disposed = true;
+            SystemEvents.PowerModeChanged -= PowerModeChanged;
+            SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged;
+            _pipeCancellation.Cancel();
+            _holdTimer.Stop();
+            _holdTimer.Dispose();
+            _hook.Dispose();
+            _rawKeyboard?.Dispose();
+            CloseSurfaces();
+            _tray.Visible = false;
+            _tray.ContextMenuStrip?.Dispose();
+            _tray.Dispose();
+            _trayIcon.Dispose();
+            if (_settingsWindow is { IsDisposed: false })
+            {
+                _settingsWindow.Close();
+                _settingsWindow.Dispose();
+            }
+            _pipeCancellation.Dispose();
+        }
+        base.Dispose(disposing);
     }
-
 }

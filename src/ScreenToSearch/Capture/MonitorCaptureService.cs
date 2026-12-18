@@ -20,7 +20,69 @@ internal sealed record MonitorInfo(string DeviceName, Rectangle PixelBounds, boo
         PixelBounds.Y + (int)Math.Round(localDip.Y * ScaleY));
 }
 
-internal sealed record MonitorFrame(MonitorInfo Monitor, byte[] Png, TimeSpan CaptureTime);
+internal sealed class MonitorFrame
+{
+    private byte[]? _png;
+
+    public MonitorInfo Monitor { get; }
+    public byte[]? RawBgra { get; }
+    public int Width { get; }
+    public int Height { get; }
+    public int Stride { get; }
+    public TimeSpan CaptureTime { get; }
+
+    public MonitorFrame(MonitorInfo monitor, byte[] rawBgra, int width, int height, int stride, TimeSpan captureTime)
+    {
+        Monitor = monitor;
+        RawBgra = rawBgra;
+        Width = width;
+        Height = height;
+        Stride = stride;
+        CaptureTime = captureTime;
+    }
+
+    public MonitorFrame(MonitorInfo monitor, byte[] png, TimeSpan captureTime)
+    {
+        Monitor = monitor;
+        _png = png;
+        Width = monitor.PixelBounds.Width;
+        Height = monitor.PixelBounds.Height;
+        Stride = Width * 4;
+        CaptureTime = captureTime;
+    }
+
+    public byte[] Png => _png ??= EncodePng();
+
+    private byte[] EncodePng()
+    {
+        if (RawBgra is null) return [];
+        using var bitmap = CreateBitmapFromRaw(RawBgra, Width, Height, Stride);
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        return stream.ToArray();
+    }
+
+    public static Bitmap CreateBitmapFromRaw(byte[] rawBgra, int width, int height, int stride)
+    {
+        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        try
+        {
+            if (data.Stride == stride)
+            {
+                Marshal.Copy(rawBgra, 0, data.Scan0, height * stride);
+            }
+            else
+            {
+                var rowBytes = Math.Min(stride, Math.Abs(data.Stride));
+                for (var y = 0; y < height; y++)
+                    Marshal.Copy(rawBgra, y * stride, data.Scan0 + y * data.Stride, rowBytes);
+            }
+        }
+        finally { bitmap.UnlockBits(data); }
+        return bitmap;
+    }
+}
 
 internal sealed class MonitorCaptureService
 {
@@ -30,12 +92,28 @@ internal sealed class MonitorCaptureService
     {
         var timer = Stopwatch.StartNew();
         var bounds = monitor.PixelBounds;
-        using var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+        var width = bounds.Width;
+        var height = bounds.Height;
+        var stride = width * 4;
+        var raw = new byte[height * stride];
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
         using (var graphics = Graphics.FromImage(bitmap))
             graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-        using var stream = new MemoryStream();
-        bitmap.Save(stream, ImageFormat.Png);
-        return new MonitorFrame(monitor, stream.ToArray(), timer.Elapsed);
+        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        try
+        {
+            if (data.Stride == stride)
+            {
+                Marshal.Copy(data.Scan0, raw, 0, raw.Length);
+            }
+            else
+            {
+                for (var y = 0; y < height; y++)
+                    Marshal.Copy(data.Scan0 + y * data.Stride, raw, y * stride, stride);
+            }
+        }
+        finally { bitmap.UnlockBits(data); }
+        return new MonitorFrame(monitor, raw, width, height, stride, timer.Elapsed);
     }
 
     private static MonitorInfo CreateInfo(Screen screen)
