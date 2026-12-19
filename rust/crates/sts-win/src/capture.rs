@@ -339,13 +339,27 @@ fn capture_monitor_dxgi_hdr(monitor: &MonitorInfo) -> Result<RawBgraImage, Strin
                         .map_err(|e| format!("DuplicateOutput: {e}"))?
                 };
 
-                // Acquire a desktop frame (initial frame after creation can occasionally be empty).
-                for attempt in 0..4 {
+                // Acquire a presented desktop frame. Right after DuplicateOutput/DuplicateOutput1,
+                // the first AcquireNextFrame call commonly returns S_OK with LastPresentTime == 0
+                // (pointer/metadata only) and an all-black surface; skip those until DWM actually
+                // presents desktop pixels.
+                let deadline = Instant::now() + std::time::Duration::from_millis(350);
+                loop {
+                    let remaining_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(120) as u32;
+                    if remaining_ms == 0 {
+                        return Err("DXGI AcquireNextFrame timed out waiting for desktop frame".into());
+                    }
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
-                    let timeout_ms = if attempt == 0 { 120 } else { 60 };
-                    match dupl.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
+                    match dupl.AcquireNextFrame(remaining_ms, &mut info, &mut resource) {
                         Ok(()) => {
+                            if info.LastPresentTime == 0 || info.AccumulatedFrames == 0 {
+                                let _ = dupl.ReleaseFrame();
+                                continue;
+                            }
                             let res = (|| -> Result<RawBgraImage, String> {
                                 let desktop_res = resource.ok_or("Empty desktop resource")?;
                                 let tex: ID3D11Texture2D = desktop_res
@@ -388,6 +402,7 @@ fn capture_monitor_dxgi_hdr(monitor: &MonitorInfo) -> Result<RawBgraImage, Strin
 
                                 let copy_res = if td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                                     let inv_white = 1.0f32 / monitor.sdr_white_scale.max(1.0);
+                                    let lut = build_f16_srgb_lut(inv_white);
                                     for y in 0..h {
                                         let src_ptr = (mapped.pData as *const u8)
                                             .add(y * mapped.RowPitch as usize)
@@ -397,12 +412,9 @@ fn capture_monitor_dxgi_hdr(monitor: &MonitorInfo) -> Result<RawBgraImage, Strin
                                         for x in 0..w {
                                             let si = x * 4;
                                             let di = x * 4;
-                                            let r = f16_to_f32(src[si]) * inv_white;
-                                            let g = f16_to_f32(src[si + 1]) * inv_white;
-                                            let b = f16_to_f32(src[si + 2]) * inv_white;
-                                            dst[di] = linear_to_srgb_u8(b);
-                                            dst[di + 1] = linear_to_srgb_u8(g);
-                                            dst[di + 2] = linear_to_srgb_u8(r);
+                                            dst[di] = lut[src[si + 2] as usize];
+                                            dst[di + 1] = lut[src[si + 1] as usize];
+                                            dst[di + 2] = lut[src[si] as usize];
                                             dst[di + 3] = 255;
                                         }
                                     }
@@ -435,18 +447,12 @@ fn capture_monitor_dxgi_hdr(monitor: &MonitorInfo) -> Result<RawBgraImage, Strin
                                 })
                             })();
                             let _ = dupl.ReleaseFrame();
-                            if res.is_ok() {
-                                return res;
-                            }
-                            if attempt == 3 {
-                                return res;
-                            }
+                            return res;
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                         Err(e) => return Err(format!("AcquireNextFrame: {e}")),
                     }
                 }
-                return Err("DXGI AcquireNextFrame timed out".into());
             }
         }
     }
@@ -495,6 +501,16 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+#[inline]
+fn build_f16_srgb_lut(inv_white: f32) -> Vec<u8> {
+    let mut lut = vec![0u8; 65536];
+    // Only positive finite half-floats (0x0001..0x7C00) map to non-zero sRGB values.
+    for bits in 1u16..0x7C00 {
+        lut[bits as usize] = linear_to_srgb_u8(f16_to_f32(bits) * inv_white);
+    }
+    lut
+}
+
 pub fn capture_monitor(monitor: &MonitorInfo) -> Result<MonitorFrame, String> {
     let start = Instant::now();
     let image = if monitor.hdr_enabled {
@@ -532,4 +548,19 @@ pub fn capture_all_monitors(cursor: PointI) -> Result<Vec<MonitorFrame>, String>
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_srgb_lut_matches_direct_conversion() {
+        let inv_white = 1.0f32 / 4.25;
+        let lut = build_f16_srgb_lut(inv_white);
+        for bits in 0..=u16::MAX {
+            let expected = linear_to_srgb_u8(f16_to_f32(bits) * inv_white);
+            assert_eq!(lut[bits as usize], expected, "mismatch for f16 bits {bits:#06x}");
+        }
+    }
 }
