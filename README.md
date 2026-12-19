@@ -16,9 +16,9 @@
 
 <br />
 
-<img src="docs/media/illustrated-walkthrough.gif" alt="Animated walkthrough of Screen to Search: hold Caps Lock, select words or lasso an image, then copy, search, or translate" width="860" />
+<a href="https://cdn.jsdelivr.net/gh/SulkBash/ScreenToSearch@0d79afcdf122c68315cae1a164c5590beebc28e8/docs/media/screen-to-search-demo.mp4"><img src="docs/media/walkthrough-cover.webp" alt="Watch Screen to Search copy text, capture a freehand cutout, and read a QR code on Windows." width="860" /></a>
 
-<sub>Illustrated walkthrough of the native Windows interface showing hold-to-capture, Smart word selection, Lasso cutout capture, and instant actions.<br /><a href="docs/media/screen-to-search-demo.mp4">Watch full 24 fps MP4</a> · <a href="docs/media/README.md">Image credits &amp; demo script</a></sub>
+<sub><a href="https://cdn.jsdelivr.net/gh/SulkBash/ScreenToSearch@0d79afcdf122c68315cae1a164c5590beebc28e8/docs/media/screen-to-search-demo.mp4">Watch the Windows demo (1080p, 60 fps)</a> · <a href="https://raw.githubusercontent.com/SulkBash/ScreenToSearch/0d79afcdf122c68315cae1a164c5590beebc28e8/docs/media/screen-to-search-demo.mp4">Download MP4 (10 MB)</a> · <a href="#feature-demos">View silent clips</a> · <a href="docs/media/README.md">Credits and production notes</a></sub>
 
 </div>
 
@@ -42,18 +42,18 @@ Want to copy text from a screenshot, grab a line from a paused video, look up an
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3 align="center">Smart Word &amp; Character Selection</h3>
+      <h3 align="center">Select text in an image</h3>
       <p align="center">
-        <img src="docs/media/demo-smart-text.gif" alt="Smart word selection and character-level Text mode demo" width="100%" />
+        <img src="docs/media/demo-smart-text.webp" alt="Select the words Eagle Nebula in an image and choose Copy text." width="100%" />
       </p>
       <p>
         Click a word or drag across a passage in <strong>Smart (<kbd>A</kbd>)</strong> mode, or switch to <strong>Text (<kbd>T</kbd>)</strong> mode to select exact characters, numbers, or substrings — then copy, search, or translate in one click.
       </p>
     </td>
     <td width="50%" valign="top">
-      <h3 align="center">Freehand Lasso &amp; Area Capture</h3>
+      <h3 align="center">Capture a freehand cutout</h3>
       <p align="center">
-        <img src="docs/media/demo-lasso-image.gif" alt="Freehand lasso image capture demo" width="100%" />
+        <img src="docs/media/demo-lasso-image.webp" alt="Press L, trace a pillar of gas and dust, and copy the cutout." width="100%" />
       </p>
       <p>
         Press <kbd>L</kbd> to circle any object with a freehand lasso or <kbd>R</kbd> to draw a rectangle. Copy the bright cutout straight to your clipboard, or drag an empty area in Smart mode to auto-detect text vs. image.
@@ -62,16 +62,16 @@ Want to copy text from a screenshot, grab a line from a paused video, look up an
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3 align="center">Instant Local QR Detection</h3>
+      <h3 align="center">Read a QR code</h3>
       <p align="center">
-        <img src="docs/media/demo-qr-code.gif" alt="Local QR code detection and preview card demo" width="100%" />
+        <img src="docs/media/demo-qr-code.webp" alt="Preview a QR code and copy its GitHub link." width="100%" />
       </p>
       <p>
         In <strong>Smart</strong> mode, QR codes on screen are automatically highlighted. Click a code or press <kbd>Q</kbd> to cycle through detected codes, inspect the decoded payload, and choose <strong>Open link</strong> or <strong>Copy contents</strong>.
       </p>
     </td>
     <td width="50%" valign="top">
-      <h3 align="center">Native Dark Settings</h3>
+      <h3 align="center">Customize your shortcuts</h3>
       <p align="center">
         <img src="docs/media/settings-preview.png" alt="Native dark Win32 Settings window preview" width="100%" />
       </p>

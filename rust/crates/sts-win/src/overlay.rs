@@ -1818,3 +1818,7 @@ fn lasso_bounds(pts: &[PointI], w: i32, h: i32) -> RectI {
 fn _keep_imports(_: Option<PixelBounds>, _: Option<OcrWord>, _: Option<fn(HDC, i32, i32, i32, i32) -> i32>) {
     let _ = ExcludeClipRect;
 }
+
+#[cfg(test)]
+#[path = "../../../../tools/native_demo.rs"]
+mod native_demo;
