@@ -1,13 +1,15 @@
 use std::ffi::OsStr;
+use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
+use image::{ColorType, ImageEncoder};
 use sts_core::models::RawBgraImage;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -97,6 +99,26 @@ pub fn copy_bgra_to_clipboard(owner: HWND, img: &RawBgraImage) -> Result<(), Str
     if w == 0 || h == 0 {
         return Err("Selection has no pixels.".into());
     }
+
+    // Encode RGBA PNG to preserve alpha transparency (especially for Lasso cutouts)
+    // in modern apps while also publishing a white-composited CF_DIB for legacy apps.
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_row = &img.data[y * img.stride..y * img.stride + w * 4];
+        let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            let i = x * 4;
+            dst_row[i] = src_row[i + 2];
+            dst_row[i + 1] = src_row[i + 1];
+            dst_row[i + 2] = src_row[i];
+            dst_row[i + 3] = src_row[i + 3];
+        }
+    }
+    let mut png_bytes = Vec::new();
+    let png_ok = image::codecs::png::PngEncoder::new(Cursor::new(&mut png_bytes))
+        .write_image(&rgba, img.width, img.height, ColorType::Rgba8.into())
+        .is_ok();
+
     let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
     let row_bytes = w * 4;
     let total = header_size + row_bytes * h;
@@ -112,10 +134,28 @@ pub fn copy_bgra_to_clipboard(owner: HWND, img: &RawBgraImage) -> Result<(), Str
         ..Default::default()
     };
 
+    let png_fmt_name = to_wide("PNG");
+
     unsafe {
+        let png_fmt = RegisterClipboardFormatW(PCWSTR(png_fmt_name.as_ptr()));
         OpenClipboard(Some(owner)).map_err(|e| format!("OpenClipboard: {e}"))?;
         let res = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+
+            if png_ok && png_fmt != 0 && !png_bytes.is_empty() {
+                if let Ok(hpng) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
+                    let dst = GlobalLock(hpng) as *mut u8;
+                    if !dst.is_null() {
+                        ptr::copy_nonoverlapping(png_bytes.as_ptr(), dst, png_bytes.len());
+                        let _ = GlobalUnlock(hpng);
+                        let _ = SetClipboardData(
+                            png_fmt,
+                            Some(windows::Win32::Foundation::HANDLE(hpng.0)),
+                        );
+                    }
+                }
+            }
+
             let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total)
                 .map_err(|e| format!("GlobalAlloc: {e}"))?;
             let dst = GlobalLock(hmem) as *mut u8;
@@ -125,10 +165,23 @@ pub fn copy_bgra_to_clipboard(owner: HWND, img: &RawBgraImage) -> Result<(), Str
             ptr::copy_nonoverlapping(&bmi as *const _ as *const u8, dst, header_size);
             let pixels = dst.add(header_size);
             for y in 0..h {
-                // Bottom-up row order
-                let src_row = (h - 1 - y) * img.stride;
-                let dst_row = y * row_bytes;
-                ptr::copy_nonoverlapping(img.data.as_ptr().add(src_row), pixels.add(dst_row), row_bytes);
+                // Bottom-up row order; composite transparent pixels onto white so legacy DIB consumers
+                // don't show black boxes around lasso selections.
+                let src_row = &img.data[(h - 1 - y) * img.stride..(h - 1 - y) * img.stride + row_bytes];
+                let dst_row = std::slice::from_raw_parts_mut(pixels.add(y * row_bytes), row_bytes);
+                for x in 0..w {
+                    let i = x * 4;
+                    let a = src_row[i + 3] as u32;
+                    if a == 255 {
+                        dst_row[i..i + 4].copy_from_slice(&src_row[i..i + 4]);
+                    } else {
+                        let inv = 255 - a;
+                        dst_row[i] = ((src_row[i] as u32 * a + 255 * inv) / 255) as u8;
+                        dst_row[i + 1] = ((src_row[i + 1] as u32 * a + 255 * inv) / 255) as u8;
+                        dst_row[i + 2] = ((src_row[i + 2] as u32 * a + 255 * inv) / 255) as u8;
+                        dst_row[i + 3] = 255;
+                    }
+                }
             }
             let _ = GlobalUnlock(hmem);
             let _ = SetClipboardData(CF_DIB, Some(windows::Win32::Foundation::HANDLE(hmem.0)))

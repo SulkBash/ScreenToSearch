@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use rayon::prelude::*;
 use rxing::common::HybridBinarizer;
 use rxing::multi::{GenericMultipleBarcodeReader, MultipleBarcodeReader};
 use rxing::qrcode::QRCodeReader;
@@ -36,37 +37,54 @@ pub fn find_qr_codes_bgra(bgra: &[u8], width: u32, height: u32, stride: usize) -
     let mut targets: Vec<QrCodeTarget> = Vec::new();
 
     // Pass 1: native resolution (normal + inverted)
-    scan_luma(&luma, width, height, 1.0, frame, &mut targets, false);
-    scan_luma(&luma, width, height, 1.0, frame, &mut targets, true);
+    scan_luma(&luma, width, height, 1.0, 0, 0, frame, &mut targets, false);
+    scan_luma(&luma, width, height, 1.0, 0, 0, frame, &mut targets, true);
 
-    // Pass 2: 2x upscaled luma for small/dense QR codes (only when image is reasonable size)
+    // Pass 2: 2x upscaled luma for small/dense QR codes.
+    // On standard monitors (<= 2600x1600), upscale the full frame; on 4K / 5K / ultrawide displays,
+    // scan overlapping 2x tiles in parallel so small QR codes are detected everywhere with bounded memory.
     if width <= 2600 && height <= 1600 {
-        let w2 = w * 2;
-        let h2 = h * 2;
-        let mut up = vec![0u8; w2 * h2];
-        for y in 0..h2 {
-            let sy = (y as f32 * 0.5).min((h - 1) as f32);
-            let y0 = sy as usize;
-            let y1 = (y0 + 1).min(h - 1);
-            let fy = sy - y0 as f32;
-            for x in 0..w2 {
-                let sx = (x as f32 * 0.5).min((w - 1) as f32);
-                let x0 = sx as usize;
-                let x1 = (x0 + 1).min(w - 1);
-                let fx = sx - x0 as f32;
-                let v00 = luma[y0 * w + x0] as f32;
-                let v10 = luma[y0 * w + x1] as f32;
-                let v01 = luma[y1 * w + x0] as f32;
-                let v11 = luma[y1 * w + x1] as f32;
-                let v = v00 * (1.0 - fx) * (1.0 - fy)
-                    + v10 * fx * (1.0 - fy)
-                    + v01 * (1.0 - fx) * fy
-                    + v11 * fx * fy;
-                up[y * w2 + x] = v.round().clamp(0.0, 255.0) as u8;
+        let (up, w2, h2) = upscale_luma_2x(&luma, w, h, 0, 0, w, h);
+        scan_luma(&up, w2, h2, 0.5, 0, 0, frame, &mut targets, false);
+        scan_luma(&up, w2, h2, 0.5, 0, 0, frame, &mut targets, true);
+    } else {
+        const TILE_W: usize = 1600;
+        const TILE_H: usize = 1200;
+        const OVERLAP: usize = 240;
+        let step_x = TILE_W - OVERLAP;
+        let step_y = TILE_H - OVERLAP;
+        let mut tiles: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut ty = 0usize;
+        loop {
+            let th = TILE_H.min(h - ty);
+            let mut tx = 0usize;
+            loop {
+                let tw = TILE_W.min(w - tx);
+                tiles.push((tx, ty, tw, th));
+                if tx + tw >= w {
+                    break;
+                }
+                tx = (tx + step_x).min(w - TILE_W.min(w));
             }
+            if ty + th >= h {
+                break;
+            }
+            ty = (ty + step_y).min(h - TILE_H.min(h));
         }
-        scan_luma(&up, w2 as u32, h2 as u32, 0.5, frame, &mut targets, false);
-        scan_luma(&up, w2 as u32, h2 as u32, 0.5, frame, &mut targets, true);
+
+        let tile_targets: Vec<Vec<QrCodeTarget>> = tiles
+            .into_par_iter()
+            .map(|(tx, ty, tw, th)| {
+                let (up, w2, h2) = upscale_luma_2x(&luma, w, h, tx, ty, tw, th);
+                let mut local = Vec::new();
+                scan_luma(&up, w2, h2, 0.5, tx as i32, ty as i32, frame, &mut local, false);
+                scan_luma(&up, w2, h2, 0.5, tx as i32, ty as i32, frame, &mut local, true);
+                local
+            })
+            .collect();
+        for local in tile_targets {
+            targets.extend(local);
+        }
     }
 
     // Deduplicate overlapping detections with the same text
@@ -90,11 +108,54 @@ pub fn find_qr_codes_bgra(bgra: &[u8], width: u32, height: u32, stride: usize) -
     deduped
 }
 
+fn upscale_luma_2x(
+    luma: &[u8],
+    full_w: usize,
+    _full_h: usize,
+    ox: usize,
+    oy: usize,
+    tw: usize,
+    th: usize,
+) -> (Vec<u8>, u32, u32) {
+    let w2 = tw * 2;
+    let h2 = th * 2;
+    let mut up = vec![0u8; w2 * h2];
+    let max_x = tw.saturating_sub(1);
+    let max_y = th.saturating_sub(1);
+    for y in 0..h2 {
+        let sy = (y as f32 * 0.5).min(max_y as f32);
+        let y0 = sy as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let fy = sy - y0 as f32;
+        let row0 = (oy + y0) * full_w + ox;
+        let row1 = (oy + y1) * full_w + ox;
+        let dst = &mut up[y * w2..(y + 1) * w2];
+        for x in 0..w2 {
+            let sx = (x as f32 * 0.5).min(max_x as f32);
+            let x0 = sx as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let fx = sx - x0 as f32;
+            let v00 = luma[row0 + x0] as f32;
+            let v10 = luma[row0 + x1] as f32;
+            let v01 = luma[row1 + x0] as f32;
+            let v11 = luma[row1 + x1] as f32;
+            let v = v00 * (1.0 - fx) * (1.0 - fy)
+                + v10 * fx * (1.0 - fy)
+                + v01 * (1.0 - fx) * fy
+                + v11 * fx * fy;
+            dst[x] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (up, w2 as u32, h2 as u32)
+}
+
 fn scan_luma(
     luma: &[u8],
     width: u32,
     height: u32,
     coord_scale: f32,
+    offset_x: i32,
+    offset_y: i32,
     frame: RectI,
     out: &mut Vec<QrCodeTarget>,
     inverted: bool,
@@ -135,8 +196,8 @@ fn scan_luma(
         let mut min_y = f32::MAX;
         let mut max_y = f32::MIN;
         for p in pts {
-            let x = p.x * coord_scale;
-            let y = p.y * coord_scale;
+            let x = p.x * coord_scale + offset_x as f32;
+            let y = p.y * coord_scale + offset_y as f32;
             min_x = min_x.min(x);
             max_x = max_x.max(x);
             min_y = min_y.min(y);

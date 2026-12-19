@@ -1089,19 +1089,22 @@ class WaylandHost:
                                                             min(width, right - x), min(height, bottom - y))))
                     GLib.idle_add(overlay.set_qr_codes, local)
 
-            def recognize_screen():
-                try:
-                    words = recognize_words(str(path))
-                except (RuntimeError, ImportError, OSError):
-                    words = []
-                finally:
-                    if owned:
-                        path.unlink(missing_ok=True)
+            def dispatch_words(words):
                 for overlay, (x, y, width, height) in zip(overlays, crops):
                     local = [word.offset(-x, -y)
                              for word in words if x <= word.x + word.width / 2 < x + width
                              and y <= word.y + word.height / 2 < y + height]
                     GLib.idle_add(overlay.set_words, local)
+
+            def recognize_screen():
+                try:
+                    words = recognize_words(str(path), on_partial=dispatch_words)
+                except (RuntimeError, ImportError, OSError):
+                    words = []
+                finally:
+                    if owned:
+                        path.unlink(missing_ok=True)
+                dispatch_words(words)
 
             threading.Thread(target=recognize_qr, daemon=True).start()
             threading.Thread(target=recognize_screen, daemon=True).start()

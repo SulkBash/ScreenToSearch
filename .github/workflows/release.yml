@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 jobs:
-  windows-linux:
+  windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -62,31 +62,58 @@ jobs:
           }
           $report = Get-Content ocr-lifecycle-report.json -Raw | ConvertFrom-Json
           if ($report.passed -ne $true) { throw "OCR lifecycle self-test failed: $($report.error)" }
+      - name: Package Windows release
+        shell: pwsh
+        run: Compress-Archive -Path publish/* -DestinationPath ScreenToSearch-win-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenToSearch-win-x64
+          path: ScreenToSearch-win-x64.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - name: Build native Rust OcrHelper for Linux
+        working-directory: rust
+        run: cargo build --release -p sts-ocr-helper
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Verify shared Linux OCR lifecycle
+      - name: Verify shared Linux OCR lifecycle (Python fallback)
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           python -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"
           python -m unittest discover -s linux/tests -v
           python linux/tests/ocr_smoke.py
-      - name: Package release
-        shell: pwsh
+      - name: Stage and package Linux release with native Rust OcrHelper
+        env:
+          ORT_VERSION: '1.23.2'
         run: |
-          Compress-Archive -Path publish/* -DestinationPath ScreenToSearch-win-x64.zip
-          New-Item -ItemType Directory -Path linux-package/linux/models -Force | Out-Null
-          Copy-Item -Path linux/* -Destination linux-package/linux -Recurse
-          Copy-Item -Path models/v6 -Destination linux-package/linux/models -Recurse
-          Copy-Item -Path README.md,LICENSE,APACHE-2.0-LICENSE.txt,THIRD_PARTY_LICENSES.txt -Destination linux-package
-          Compress-Archive -Path linux-package/* -DestinationPath ScreenToSearch-linux.zip
+          mkdir -p linux-package/linux/models linux-package/linux/OcrHelper
+          cp -r linux/* linux-package/linux/
+          rm -rf linux-package/linux/__pycache__ linux-package/linux/tests/__pycache__
+          cp -r models/v6 linux-package/linux/models/
+          cp rust/target/release/OcrHelper linux-package/linux/OcrHelper/OcrHelper
+          chmod +x linux-package/linux/OcrHelper/OcrHelper
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" -o ort.tgz
+          tar -xzf ort.tgz
+          cp "onnxruntime-linux-x64-${ORT_VERSION}/lib/libonnxruntime.so.${ORT_VERSION}" linux-package/linux/OcrHelper/libonnxruntime.so
+          rm -rf ort.tgz "onnxruntime-linux-x64-${ORT_VERSION}"
+          SCREEN_TO_SEARCH_MODEL_DIR="$(pwd)/linux-package/linux/models/v6" \
+            LD_LIBRARY_PATH="$(pwd)/linux-package/linux/OcrHelper" \
+            python -c 'import json, subprocess; out = subprocess.check_output(["./linux-package/linux/OcrHelper/OcrHelper", "docs/media/wikipedia-reference.png"], text=True); words = json.loads(out); assert len(words) > 20, len(words); print(f"Linux native Rust OcrHelper recognized {len(words)} words")'
+          cp README.md LICENSE APACHE-2.0-LICENSE.txt THIRD_PARTY_LICENSES.txt linux-package/
+          (cd linux-package && zip -qr ../ScreenToSearch-linux.zip .)
       - uses: actions/upload-artifact@v4
         with:
-          name: ScreenToSearch-win-linux
-          path: |
-            ScreenToSearch-win-x64.zip
-            ScreenToSearch-linux.zip
+          name: ScreenToSearch-linux
+          path: ScreenToSearch-linux.zip
 
   macos:
     strategy:
@@ -118,7 +145,7 @@ jobs:
           path: ScreenToSearch-macos-${{ matrix.arch }}.zip
 
   package-check:
-    needs: [windows-linux, macos]
+    needs: [windows, linux, macos]
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7

@@ -1,7 +1,15 @@
-"""PP-OCRv6 text and word geometry for the Linux app."""
+"""PP-OCRv6 text and word geometry for the Linux app.
 
+Prefers the bundled native Rust `OcrHelper` (`sts-ocr-helper`) + `libonnxruntime.so`
+when present, and falls back to Python RapidOCR so source checkouts and tests work
+without compiling Rust first.
+"""
+
+import json
 import os
 from pathlib import Path
+import subprocess
+import tempfile
 import threading
 
 from word_selection import Character, Word, is_cjk, text_for_indices
@@ -17,15 +25,173 @@ def model_dir():
     return installed if installed.is_dir() else source
 
 
-def available():
-    try:
-        import rapidocr  # noqa: F401
-    except ImportError:
-        return False
+def _models_present():
     root = model_dir()
     return all((root / name).is_file() for name in (
         "PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx", "ppocrv6_small_dict.txt"))
 
+
+def native_helper_path():
+    if os.environ.get("SCREEN_TO_SEARCH_USE_PYTHON_OCR", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    override = os.environ.get("SCREEN_TO_SEARCH_OCR_HELPER")
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "OcrHelper" / "OcrHelper", here / "OcrHelper"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def available():
+    if not _models_present():
+        return False
+    if native_helper_path() is not None:
+        return True
+    try:
+        import rapidocr  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _words_from_helper_json(items):
+    words = []
+    for item in items or ():
+        chars = tuple(
+            Character(
+                c["text"],
+                round(c["x"]),
+                round(c["y"]),
+                max(1, round(c["width"])),
+                max(1, round(c["height"])),
+            )
+            for c in (item.get("characters") or ())
+        )
+        line = tuple(item.get("line") or (0, 0, 0))
+        words.append(Word(
+            item["text"],
+            round(item["x"]),
+            round(item["y"]),
+            max(1, round(item["width"])),
+            max(1, round(item["height"])),
+            line,
+            item.get("spaceBefore"),
+            chars if len(chars) > 1 else (),
+        ))
+    return words
+
+
+class _NativeOcrWorker:
+    """Persistent client for the native Rust `OcrHelper --serve` process."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+
+    def _stop_locked(self):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _ensure_started_locked(self, helper):
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self._stop_locked()
+        env = os.environ.copy()
+        env["SCREEN_TO_SEARCH_MODEL_DIR"] = str(model_dir())
+        helper_dir = str(helper.parent)
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{helper_dir}:{existing_ld}" if existing_ld else helper_dir
+        self._proc = subprocess.Popen(
+            [str(helper), "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+
+    def _send_locked(self, helper, request_obj, on_partial=None):
+        self._ensure_started_locked(helper)
+        proc = self._proc
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        payload = (json.dumps(request_obj) + "\n").encode("utf-8")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        while True:
+            raw_line = proc.stdout.readline()
+            if not raw_line:
+                raise RuntimeError("Native OcrHelper exited unexpectedly.")
+            resp = json.loads(raw_line.decode("utf-8"))
+            if resp.get("error"):
+                raise RuntimeError(resp["error"])
+            if resp.get("partial"):
+                if on_partial is not None and resp.get("words"):
+                    on_partial(_words_from_helper_json(resp["words"]))
+                continue
+            return _words_from_helper_json(resp.get("words"))
+
+    def recognize(self, helper, image, *, include_characters=True, focus=None, on_partial=None):
+        temp_path = None
+        try:
+            if isinstance(image, (str, os.PathLike)):
+                path = str(image)
+            elif isinstance(image, (bytes, bytearray, memoryview)):
+                fd, temp_path = tempfile.mkstemp(prefix="sts-ocr-", suffix=".png")
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(image)
+                path = temp_path
+            else:
+                raise TypeError("Unsupported image input for native OcrHelper.")
+
+            req = {
+                "path": path,
+                "includeCharacters": bool(include_characters),
+                "maxSide": 2048 if temp_path is None else 0,
+                "stream": on_partial is not None,
+            }
+            if focus is not None:
+                req["focus"] = [int(round(focus[0])), int(round(focus[1]))]
+
+            with self._lock:
+                try:
+                    return self._send_locked(helper, req, on_partial=on_partial)
+                except (OSError, RuntimeError, ValueError):
+                    # Worker may have exited cleanly on its 60-second idle timeout; retry once.
+                    self._stop_locked()
+                    return self._send_locked(helper, req, on_partial=on_partial)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def shutdown(self):
+        with self._lock:
+            self._stop_locked()
+
+
+_native_worker = _NativeOcrWorker()
 
 _engine = None
 _engine_lock = threading.Lock()
@@ -104,6 +270,9 @@ def _run_ocr(image, include_characters=False):
                 _idle_timer.start()
 
 
+_DEFAULT_RUN_OCR = _run_ocr
+
+
 def _bounds(polygon):
     left = round(min(point[0] for point in polygon))
     top = round(min(point[1] for point in polygon))
@@ -161,7 +330,17 @@ def _line_targets(line_text, line_words, line_index):
     return result
 
 
-def recognize_words(image, *, include_characters=True):
+def recognize_words(image, *, include_characters=True, focus=None, on_partial=None):
+    helper = native_helper_path()
+    if helper is not None and _run_ocr is _DEFAULT_RUN_OCR:
+        return _native_worker.recognize(
+            helper,
+            image,
+            include_characters=include_characters,
+            focus=focus,
+            on_partial=on_partial,
+        )
+
     result = _run_ocr(image, include_characters=include_characters)
     if result.boxes is None or result.txts is None:
         return []

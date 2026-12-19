@@ -1,7 +1,7 @@
 [package]
 name = "sts-ocr-helper"
-version = "0.8.1"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [[bin]]
 name = "OcrHelper"

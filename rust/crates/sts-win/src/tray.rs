@@ -23,11 +23,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer,
-    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, MF_SEPARATOR, MF_STRING,
-    MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT,
-    WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+    GWLP_USERDATA, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::capture::capture_all_monitors;
@@ -60,10 +60,13 @@ struct HostState {
     recording: bool,
     opening: bool,
     tray_added: bool,
+    taskbar_created_msg: u32,
 }
 
 impl HostState {
     fn new(settings: AppSettings) -> Self {
+        let tb_w = to_wide("TaskbarCreated");
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_w.as_ptr())) };
         Self {
             hwnd: HWND::default(),
             settings,
@@ -73,6 +76,7 @@ impl HostState {
             recording: false,
             opening: false,
             tray_added: false,
+            taskbar_created_msg,
         }
     }
 
@@ -218,6 +222,7 @@ pub fn run() -> i32 {
     }
 
     let settings = AppSettings::load();
+    worker::set_hardware_acceleration(settings.hardware_acceleration);
     startup_refresh_if_enabled();
 
     let class_w = to_wide(HOST_CLASS);
@@ -411,6 +416,7 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_APP_SETTINGS_UPDATED => {
             if let Some(updated) = settings_ui::read_settings_from_window(st.settings_hwnd) {
+                worker::set_hardware_acceleration(updated.hardware_acceleration);
                 st.settings = updated;
                 let _ = st.settings.save();
                 if !st.recording {
@@ -452,6 +458,11 @@ unsafe extern "system" fn host_wnd_proc(
                 drop(Box::from_raw(ptr));
                 PostQuitMessage(0);
             }
+            LRESULT(0)
+        }
+        _ if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg => {
+            st.tray_added = false;
+            st.add_tray_icon();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

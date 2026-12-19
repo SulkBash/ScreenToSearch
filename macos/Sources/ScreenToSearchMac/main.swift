@@ -99,6 +99,10 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
         startup.target = self
         startup.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(startup)
+        let hwAccel = NSMenuItem(title: "Hardware acceleration (CoreML)", action: #selector(toggleHardwareAcceleration(_:)), keyEquivalent: "")
+        hwAccel.target = self
+        hwAccel.state = UserDefaults.standard.bool(forKey: "hardwareAcceleration") ? .on : .off
+        menu.addItem(hwAccel)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
@@ -136,6 +140,13 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
         } catch {
             showError("Start at login: \(error.localizedDescription)")
         }
+        buildMenu()
+    }
+
+    @objc private func toggleHardwareAcceleration(_ sender: NSMenuItem) {
+        let next = !UserDefaults.standard.bool(forKey: "hardwareAcceleration")
+        UserDefaults.standard.set(next, forKey: "hardwareAcceleration")
+        OCRBridge.resetWorker()
         buildMenu()
     }
 
@@ -217,11 +228,24 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                 }
                 if captures.isEmpty { throw NSError(domain: "ScreenToSearch", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "No displays were available for capture."]) }
+                // Prioritize the display containing the cursor first.
+                let mouseLoc = NSEvent.mouseLocation
+                captures.sort { a, b in
+                    a.0.frame.contains(mouseLoc) && !b.0.frame.contains(mouseLoc)
+                }
+                var ocrJobs: [(CaptureOverlay, CGImage, CGPoint?)] = []
                 for (screen, image) in captures {
                     let overlay = CaptureOverlay(screen: screen, image: image,
                                                  action: { [weak self] choice, surface in self?.perform(choice, on: surface) },
                                                  close: { [weak self] in self?.dismissOverlays() })
                     overlays.append(overlay)
+                    let focusPoint: CGPoint? = screen.frame.contains(mouseLoc)
+                        ? CGPoint(
+                            x: (mouseLoc.x - screen.frame.minX) * CGFloat(image.width) / max(1, screen.frame.width),
+                            y: (screen.frame.maxY - mouseLoc.y) * CGFloat(image.height) / max(1, screen.frame.height)
+                        )
+                        : nil
+                    ocrJobs.append((overlay, image, focusPoint))
                     DispatchQueue.global(qos: .userInitiated).async { [weak overlay] in
                         do {
                             let codes = try ScreenQrScanner.recognize(image)
@@ -232,12 +256,26 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                             NSLog("QR recognition unavailable: %@", error.localizedDescription)
                         }
                     }
-                    DispatchQueue.global(qos: .userInitiated).async {
+                }
+                // Run OCR in cursor-monitor-first order with Wave 0/Wave 1 partial streaming.
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    for (overlay, image, focus) in ocrJobs {
                         do {
-                            let words = try OCRBridge.recognize(image)
-                            Task { @MainActor in overlay.surface.words = words }
+                            let words = try OCRBridge.recognize(image, focus: focus) { [weak overlay] partialWords in
+                                Task { @MainActor in
+                                    guard let overlay, overlay.isVisible else { return }
+                                    let surface = overlay.surface
+                                    if surface.selected.isEmpty && surface.characterRange == nil
+                                        && surface.selectionRect == nil && surface.lasso.isEmpty {
+                                        surface.words = partialWords
+                                    }
+                                }
+                            }
+                            Task { @MainActor [weak overlay] in
+                                if let overlay, overlay.isVisible { overlay.surface.words = words }
+                            }
                         } catch {
-                            Task { @MainActor in self.showError("OCR: \(error.localizedDescription)") }
+                            Task { @MainActor [weak self] in self?.showError("OCR: \(error.localizedDescription)") }
                         }
                     }
                 }
@@ -380,7 +418,7 @@ if CommandLine.arguments.contains("--overlay-selftest") {
     }
 } else if CommandLine.arguments.contains("--check") {
     let resources = OCRBridge.resources
-    let required = ["ocr_helper.py", "v6_ocr.py", "word_selection.py",
+    let required = ["OcrHelper/OcrHelper", "OcrHelper/libonnxruntime.dylib",
                     "models/v6/PP-OCRv6_det_small.onnx", "models/v6/PP-OCRv6_rec_small.onnx",
                     "models/v6/ppocrv6_small_dict.txt"]
     let missing = required.filter { !FileManager.default.fileExists(atPath: resources.appendingPathComponent($0).path) }
@@ -388,7 +426,7 @@ if CommandLine.arguments.contains("--overlay-selftest") {
         fputs("Missing macOS resources: \(missing.joined(separator: ", "))\n", stderr)
         exit(1)
     }
-    print("Screen to Search macOS resources ready (PP-OCRv6)")
+    print("Screen to Search macOS resources ready (native Rust OcrHelper + PP-OCRv6)")
 } else {
     MainActor.assumeIsolated {
         let app = NSApplication.shared

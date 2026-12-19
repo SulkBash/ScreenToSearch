@@ -10,8 +10,6 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/models/v6" "$app/Contents/Resources/OcrHelper"
 cp "$binary/ScreenToSearchMac" "$app/Contents/MacOS/ScreenToSearchMac"
 cp "$repo/macos/Info.plist" "$app/Contents/Info.plist"
-cp "$repo/macos/Resources/ocr_helper.py" "$repo/linux/v6_ocr.py" \
-   "$repo/linux/word_selection.py" "$app/Contents/Resources/"
 cp "$repo/LICENSE" "$repo/APACHE-2.0-LICENSE.txt" \
    "$repo/THIRD_PARTY_LICENSES.txt" "$app/Contents/Resources/"
 

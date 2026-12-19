@@ -26,17 +26,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, IDC_CROSS, IDC_HAND,
-    SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const COPIED_CLOSE_TIMER_ID: usize = 2;
 
 use crate::capture::MonitorFrame;
 use crate::win_util::{copy_bgra_to_clipboard, copy_text_to_clipboard, open_url, to_wide};
@@ -109,8 +112,9 @@ struct PointOcrMsg {
 struct SurfaceState {
     hwnd: HWND,
     host_hwnd: HWND,
+    dpi: u32,
     settings: AppSettings,
-    frame: RawBgraImage,
+    frame: Arc<RawBgraImage>,
     frame_dib: HBITMAP,
     shaded_dib: HBITMAP,
     cancel: Arc<AtomicBool>,
@@ -128,6 +132,9 @@ struct SurfaceState {
     selection: Option<SelectionState>,
     history: Vec<Option<SelectionState>>,
     selection_version: u64,
+    ocr_scanning: bool,
+    copied_feedback: Option<ButtonAction>,
+    mouse_tracking: bool,
 
     dragging: bool,
     start: Option<PointI>,
@@ -157,21 +164,23 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
-    fn new(frame: MonitorFrame, settings: AppSettings, host_hwnd: HWND) -> Self {
+    fn new(frame: MonitorFrame, settings: AppSettings, host_hwnd: HWND, cancel: Arc<AtomicBool>) -> Self {
+        let dpi = frame.monitor.dpi_x.max(96);
         let w = frame.image.width as i32;
         let h = frame.image.height as i32;
         let (frame_dib, shaded_dib) = create_frame_dibs(&frame.image);
-        let font_ui = create_font(15, FW_SEMIBOLD.0 as i32);
-        let font_small = create_font(13, FW_NORMAL.0 as i32);
+        let font_ui = create_font(scale_px(15, dpi), FW_SEMIBOLD.0 as i32);
+        let font_small = create_font(scale_px(13, dpi), FW_NORMAL.0 as i32);
 
         let mut st = Self {
             hwnd: HWND::default(),
             host_hwnd,
+            dpi,
             settings,
-            frame: frame.image,
+            frame: Arc::new(frame.image),
             frame_dib,
             shaded_dib,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             width: w,
             height: h,
             lines: Vec::new(),
@@ -184,6 +193,9 @@ impl SurfaceState {
             selection: None,
             history: Vec::new(),
             selection_version: 0,
+            ocr_scanning: true,
+            copied_feedback: None,
+            mouse_tracking: false,
             dragging: false,
             start: None,
             drawing: Vec::new(),
@@ -210,6 +222,25 @@ impl SurfaceState {
         st
     }
 
+    #[inline]
+    fn s(&self, px: i32) -> i32 {
+        scale_px(px, self.dpi)
+    }
+
+    fn is_action_enabled(&self, action: ButtonAction) -> bool {
+        match action {
+            ButtonAction::SearchText | ButtonAction::Translate | ButtonAction::CopyText => self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| sel.text_ready && !sel.text.trim().is_empty()),
+            ButtonAction::OpenQrLink => self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| get_web_link(&sel.text).is_some()),
+            _ => true,
+        }
+    }
+
     fn rebuild_text_targets(&mut self) {
         let doc = OcrDocument { text: String::new(), lines: self.lines.clone() };
         self.hits = flatten(&doc);
@@ -233,17 +264,24 @@ impl SurfaceState {
     }
 
     fn layout_toolbar(&mut self) {
-        let tb_w = 304.min((self.width - 28).max(200));
-        let tb_h = 46;
-        let top_left = PointI::new(14, 14);
+        let margin = self.s(14);
+        let pad = self.s(6);
+        let gap = self.s(6);
+        let bw = self.s(92);
+        let bh = self.s(34);
+        let status_w = if self.ocr_scanning { self.s(92) } else { 0 };
+        let desired_w = pad * 2 + bw * 3 + gap * 2 + status_w;
+        let tb_w = desired_w.min((self.width - margin * 2).max(self.s(200)));
+        let tb_h = self.s(46);
+        let top_left = PointI::new(margin, margin);
         let mut loc = top_left;
         if self.mode == SelectionMode::Smart && !self.qr_targets.is_empty() {
-            let right = (self.width - tb_w - 14).max(14);
-            let bottom = (self.height - tb_h - 14).max(14);
+            let right = (self.width - tb_w - margin).max(margin);
+            let bottom = (self.height - tb_h - margin).max(margin);
             let candidates = [
                 top_left,
-                PointI::new(right, 14),
-                PointI::new(14, bottom),
+                PointI::new(right, margin),
+                PointI::new(margin, bottom),
                 PointI::new(right, bottom),
             ];
             for c in candidates {
@@ -255,13 +293,12 @@ impl SurfaceState {
             }
         }
         self.toolbar_rect = RectI::new(loc.x, loc.y, tb_w, tb_h);
-        let bw = 92;
-        let bh = 34;
-        let y = loc.y + 6;
+        let y = loc.y + pad;
+        let x0 = loc.x + pad;
         self.toolbar_buttons = vec![
-            UiButton { rect: RectI::new(loc.x + 6, y, bw, bh), label: "Smart (A)", action: ButtonAction::ModeSmart },
-            UiButton { rect: RectI::new(loc.x + 104, y, bw, bh), label: "Text (T)", action: ButtonAction::ModeText },
-            UiButton { rect: RectI::new(loc.x + 202, y, bw, bh), label: "Close", action: ButtonAction::Close },
+            UiButton { rect: RectI::new(x0, y, bw, bh), label: "Smart (A)", action: ButtonAction::ModeSmart },
+            UiButton { rect: RectI::new(x0 + bw + gap, y, bw, bh), label: "Text (T)", action: ButtonAction::ModeText },
+            UiButton { rect: RectI::new(x0 + (bw + gap) * 2, y, bw, bh), label: "Close", action: ButtonAction::Close },
         ];
     }
 
@@ -272,58 +309,67 @@ impl SurfaceState {
         self.qr_buttons.clear();
 
         let Some(sel) = &self.selection else { return };
+        let edge = self.s(10);
+        let gap_y = self.s(12);
+        let min_top = self.s(68);
         if let Some(qr) = &sel.qr_code {
-            let pw = 420.min((self.width - 20).max(260));
-            let ph = 104;
-            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(10, (self.width - pw - 10).max(10));
-            let below = sel.bounds.bottom() + 12;
-            let y = if below + ph <= self.height - 10 {
+            let pw = self.s(420).min((self.width - edge * 2).max(self.s(260)));
+            let ph = self.s(104);
+            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(edge, (self.width - pw - edge).max(edge));
+            let below = sel.bounds.bottom() + gap_y;
+            let y = if below + ph <= self.height - edge {
                 below
             } else {
-                (sel.bounds.top() - ph - 12).max(68).min((self.height - ph - 10).max(10))
+                (sel.bounds.top() - ph - gap_y).max(min_top).min((self.height - ph - edge).max(edge))
             };
             self.qr_panel_rect = RectI::new(x, y, pw, ph);
-            let mut bx = x + 10;
-            let by = y + ph - 42;
+            let mut bx = x + self.s(10);
+            let by = y + ph - self.s(42);
+            let bh = self.s(34);
             if get_web_link(&qr.text).is_some() {
+                let open_w = self.s(120);
                 self.qr_buttons.push(UiButton {
-                    rect: RectI::new(bx, by, 120, 34),
+                    rect: RectI::new(bx, by, open_w, bh),
                     label: "Open link",
                     action: ButtonAction::OpenQrLink,
                 });
-                bx += 128;
+                bx += open_w + self.s(8);
             }
             self.qr_buttons.push(UiButton {
-                rect: RectI::new(bx, by, 128, 34),
+                rect: RectI::new(bx, by, self.s(128), bh),
                 label: "Copy contents",
                 action: ButtonAction::CopyQrContents,
             });
         } else {
-            let pw = 516.min((self.width - 20).max(260));
-            let ph = 48;
-            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(10, (self.width - pw - 10).max(10));
-            let below = sel.bounds.bottom() + 12;
-            let y = if below + ph <= self.height - 10 {
+            let pad_x = self.s(8);
+            let btn_gap = self.s(6);
+            let bw = self.s(120);
+            let bh = self.s(34);
+            let desired_pw = pad_x * 2 + bw * 4 + btn_gap * 3;
+            let pw = desired_pw.min((self.width - edge * 2).max(self.s(260)));
+            let ph = self.s(48);
+            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(edge, (self.width - pw - edge).max(edge));
+            let below = sel.bounds.bottom() + gap_y;
+            let y = if below + ph <= self.height - edge {
                 below
             } else {
-                (sel.bounds.top() - ph - 12).max(68).min((self.height - ph - 10).max(10))
+                (sel.bounds.top() - ph - gap_y).max(min_top).min((self.height - ph - edge).max(edge))
             };
             self.action_panel_rect = RectI::new(x, y, pw, ph);
-            let bw = 120;
-            let bh = 34;
-            let by = y + 7;
+            let eff_bw = ((pw - pad_x * 2 - btn_gap * 3) / 4).max(self.s(56));
+            let by = y + (ph - bh) / 2;
             self.action_buttons = vec![
-                UiButton { rect: RectI::new(x + 8, by, bw, bh), label: "Search text", action: ButtonAction::SearchText },
-                UiButton { rect: RectI::new(x + 134, by, bw, bh), label: "Translate", action: ButtonAction::Translate },
-                UiButton { rect: RectI::new(x + 260, by, bw, bh), label: "Copy text", action: ButtonAction::CopyText },
-                UiButton { rect: RectI::new(x + 386, by, bw, bh), label: "Copy image", action: ButtonAction::CopyImage },
+                UiButton { rect: RectI::new(x + pad_x, by, eff_bw, bh), label: "Search text", action: ButtonAction::SearchText },
+                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap), by, eff_bw, bh), label: "Translate", action: ButtonAction::Translate },
+                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap) * 2, by, eff_bw, bh), label: "Copy text", action: ButtonAction::CopyText },
+                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap) * 3, by, eff_bw, bh), label: "Copy image", action: ButtonAction::CopyImage },
             ];
         }
     }
 
     fn hit_test_button(&self, pt: PointI) -> Option<ButtonAction> {
         for b in self.toolbar_buttons.iter().chain(&self.action_buttons).chain(&self.qr_buttons) {
-            if b.rect.contains_pt(pt.x, pt.y) {
+            if b.rect.contains_pt(pt.x, pt.y) && self.is_action_enabled(b.action) {
                 return Some(b.action);
             }
         }
@@ -558,8 +604,12 @@ impl SurfaceState {
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
             let opts = OcrOptions { max_side: 0, include_characters: false, ..Default::default() };
-            if let Ok(out) = worker::recognize_raw(&crop, opts, None, None, &cancel) {
-                let msg = Box::new(CropOcrMsg { version, text: out.document.text.trim().to_string() });
+            let text = match worker::recognize_raw(&crop, opts, None, None, &cancel) {
+                Ok(out) => out.document.text.trim().to_string(),
+                Err(_) => String::new(),
+            };
+            if !cancel.load(Ordering::Relaxed) {
+                let msg = Box::new(CropOcrMsg { version, text });
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_CROP_OCR, WPARAM(0), LPARAM(Box::into_raw(msg) as isize));
                 }
@@ -608,8 +658,8 @@ impl SurfaceState {
             }
             ButtonAction::CopyText => {
                 if let Some(sel) = &self.selection {
-                    if !sel.text.trim().is_empty() && copy_text_to_clipboard(self.hwnd, sel.text.trim()).is_ok() {
-                        self.close_all();
+                    if sel.text_ready && !sel.text.trim().is_empty() && copy_text_to_clipboard(self.hwnd, sel.text.trim()).is_ok() {
+                        self.trigger_copied_feedback(ButtonAction::CopyText);
                     }
                 }
             }
@@ -617,7 +667,7 @@ impl SurfaceState {
                 if let Some(sel) = &self.selection {
                     if let Ok(crop) = self.frame.crop(sel.bounds, sel.polygon.as_deref(), false) {
                         if copy_bgra_to_clipboard(self.hwnd, &crop).is_ok() {
-                            self.close_all();
+                            self.trigger_copied_feedback(ButtonAction::CopyImage);
                         }
                     }
                 }
@@ -633,10 +683,19 @@ impl SurfaceState {
             ButtonAction::CopyQrContents => {
                 if let Some(sel) = &self.selection {
                     if copy_text_to_clipboard(self.hwnd, &sel.text).is_ok() {
-                        self.close_all();
+                        self.trigger_copied_feedback(ButtonAction::CopyQrContents);
                     }
                 }
             }
+        }
+    }
+
+    fn trigger_copied_feedback(&mut self, action: ButtonAction) {
+        self.copied_feedback = Some(action);
+        self.invalidate_rect(self.action_panel_rect);
+        self.invalidate_rect(self.qr_panel_rect);
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), COPIED_CLOSE_TIMER_ID, 180, None);
         }
     }
 
@@ -865,13 +924,13 @@ impl SurfaceState {
             }
 
             // 6. Floating dark toolbar, action panel, and QR preview panel
-            self.draw_panel_and_buttons(mem_dc, self.toolbar_rect, &self.toolbar_buttons, ox, oy, None);
+            self.draw_panel_and_buttons(mem_dc, self.toolbar_rect, &self.toolbar_buttons, ox, oy, None, true);
             if !self.action_panel_rect.is_empty() {
-                self.draw_panel_and_buttons(mem_dc, self.action_panel_rect, &self.action_buttons, ox, oy, None);
+                self.draw_panel_and_buttons(mem_dc, self.action_panel_rect, &self.action_buttons, ox, oy, None, false);
             }
             if !self.qr_panel_rect.is_empty() {
                 let qr_text = self.selection.as_ref().and_then(|s| s.qr_code.as_ref()).map(|q| q.text.as_str());
-                self.draw_panel_and_buttons(mem_dc, self.qr_panel_rect, &self.qr_buttons, ox, oy, qr_text);
+                self.draw_panel_and_buttons(mem_dc, self.qr_panel_rect, &self.qr_buttons, ox, oy, qr_text, false);
             }
 
             // Blit completed backbuffer to screen
@@ -893,14 +952,17 @@ impl SurfaceState {
         ox: i32,
         oy: i32,
         qr_preview: Option<&str>,
+        is_toolbar: bool,
     ) {
         if panel.is_empty() { return; }
+        let radius = self.s(10).max(6);
+        let btn_radius = self.s(7).max(4);
         unsafe {
             let bg = CreateSolidBrush(COLORREF(rgb(28, 34, 50)));
             let border = CreatePen(PS_SOLID, 1, COLORREF(rgb(53, 65, 81)));
             let old_b = SelectObject(hdc, bg.into());
             let old_p = SelectObject(hdc, border.into());
-            let _ = RoundRect(hdc, panel.left() + ox, panel.top() + oy, panel.right() + ox, panel.bottom() + oy, 10, 10);
+            let _ = RoundRect(hdc, panel.left() + ox, panel.top() + oy, panel.right() + ox, panel.bottom() + oy, radius, radius);
             SelectObject(hdc, old_b);
             SelectObject(hdc, old_p);
             let _ = DeleteObject(bg.into());
@@ -910,56 +972,94 @@ impl SurfaceState {
             let _ = SetTextColor(hdc, COLORREF(rgb(242, 246, 252)));
 
             if let Some(txt) = qr_preview {
+                let pad = self.s(8);
                 let box_r = RECT {
-                    left: panel.left() + 8 + ox,
-                    top: panel.top() + 8 + oy,
-                    right: panel.right() - 8 + ox,
-                    bottom: panel.top() + 54 + oy,
+                    left: panel.left() + pad + ox,
+                    top: panel.top() + pad + oy,
+                    right: panel.right() - pad + ox,
+                    bottom: panel.top() + self.s(54) + oy,
                 };
                 let preview_bg = CreateSolidBrush(COLORREF(rgb(20, 26, 41)));
                 let _ = FillRect(hdc, &box_r, preview_bg);
                 let _ = DeleteObject(preview_bg.into());
                 let old_f = SelectObject(hdc, self.font_small.into());
-                let mut tr = RECT { left: box_r.left + 6, top: box_r.top + 4, right: box_r.right - 6, bottom: box_r.bottom - 4 };
+                let inset_x = self.s(6);
+                let inset_y = self.s(4);
+                let mut tr = RECT { left: box_r.left + inset_x, top: box_r.top + inset_y, right: box_r.right - inset_x, bottom: box_r.bottom - inset_y };
                 let mut wide = to_wide(txt);
                 let wlen = wide.len().saturating_sub(1);
                 let _ = DrawTextW(hdc, &mut wide[..wlen], &mut tr, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
                 SelectObject(hdc, old_f);
             }
 
+            let scanning_crop = self.selection.as_ref().is_some_and(|s| !s.text_ready);
             let old_f = SelectObject(hdc, self.font_ui.into());
             for btn in buttons {
                 let active_mode = matches!(
                     (btn.action, self.mode),
                     (ButtonAction::ModeSmart, SelectionMode::Smart) | (ButtonAction::ModeText, SelectionMode::Text)
                 );
-                let hovered = self.hover_btn == Some(btn.action);
-                let color = if active_mode {
-                    rgb(67, 112, 196)
+                let enabled = self.is_action_enabled(btn.action);
+                let copied = self.copied_feedback == Some(btn.action);
+                let hovered = enabled && self.hover_btn == Some(btn.action);
+                let (color, border_color, text_color) = if copied {
+                    (rgb(38, 134, 88), rgb(78, 186, 132), rgb(255, 255, 255))
+                } else if !enabled {
+                    (rgb(32, 40, 56), rgb(48, 59, 78), rgb(116, 129, 150))
+                } else if active_mode {
+                    (rgb(67, 112, 196), rgb(96, 140, 220), rgb(242, 246, 252))
                 } else if hovered {
-                    rgb(64, 88, 138)
+                    (rgb(64, 88, 138), rgb(96, 126, 182), rgb(242, 246, 252))
                 } else {
-                    rgb(51, 70, 111)
+                    (rgb(51, 70, 111), rgb(82, 108, 160), rgb(242, 246, 252))
                 };
                 let b_brush = CreateSolidBrush(COLORREF(color));
-                let b_pen = CreatePen(PS_SOLID, 1, COLORREF(rgb(82, 108, 160)));
+                let b_pen = CreatePen(PS_SOLID, 1, COLORREF(border_color));
                 let ob = SelectObject(hdc, b_brush.into());
                 let op = SelectObject(hdc, b_pen.into());
-                let _ = RoundRect(hdc, btn.rect.left() + ox, btn.rect.top() + oy, btn.rect.right() + ox, btn.rect.bottom() + oy, 7, 7);
+                let _ = RoundRect(hdc, btn.rect.left() + ox, btn.rect.top() + oy, btn.rect.right() + ox, btn.rect.bottom() + oy, btn_radius, btn_radius);
                 SelectObject(hdc, ob);
                 SelectObject(hdc, op);
                 let _ = DeleteObject(b_brush.into());
                 let _ = DeleteObject(b_pen.into());
 
+                let label = if copied {
+                    "Copied!"
+                } else if scanning_crop && btn.action == ButtonAction::CopyText {
+                    "Scanning…"
+                } else {
+                    btn.label
+                };
+                let _ = SetTextColor(hdc, COLORREF(text_color));
                 let mut tr = RECT {
                     left: btn.rect.left() + ox,
                     top: btn.rect.top() + oy,
                     right: btn.rect.right() + ox,
                     bottom: btn.rect.bottom() + oy,
                 };
-                let mut wide = to_wide(btn.label);
+                let mut wide = to_wide(label);
                 let wlen = wide.len().saturating_sub(1);
                 let _ = DrawTextW(hdc, &mut wide[..wlen], &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            if is_toolbar && self.ocr_scanning {
+                if let Some(last_btn) = buttons.last() {
+                    let sx = last_btn.rect.right() + self.s(8) + ox;
+                    let ex = panel.right() - self.s(8) + ox;
+                    if ex > sx + self.s(20) {
+                        SelectObject(hdc, self.font_small.into());
+                        let _ = SetTextColor(hdc, COLORREF(rgb(156, 195, 255)));
+                        let mut tr = RECT {
+                            left: sx,
+                            top: panel.top() + oy,
+                            right: ex,
+                            bottom: panel.bottom() + oy,
+                        };
+                        let mut wide = to_wide("Scanning…");
+                        let wlen = wide.len().saturating_sub(1);
+                        let _ = DrawTextW(hdc, &mut wide[..wlen], &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
             }
             SelectObject(hdc, old_f);
         }
@@ -980,10 +1080,16 @@ impl Drop for SurfaceState {
 
 pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwnd: HWND) -> Vec<HWND> {
     register_class();
+    let shared_cancel = Arc::new(AtomicBool::new(false));
     let mut hwnds = Vec::with_capacity(frames.len());
+    let mut ocr_jobs: Vec<(isize, Arc<RawBgraImage>, Option<PointI>)> = Vec::with_capacity(frames.len());
+
     for frame in frames {
         let bounds = frame.monitor.bounds;
-        let state = Box::new(SurfaceState::new(frame, settings.clone(), host_hwnd));
+        let state = Box::new(SurfaceState::new(frame, settings.clone(), host_hwnd, shared_cancel.clone()));
+        let frame_arc = state.frame.clone();
+        let w = state.width;
+        let h_px = state.height;
         let ptr = Box::into_raw(state);
         let class_w = to_wide(OVERLAY_CLASS);
         let title_w = to_wide("Screen to Search surface");
@@ -1006,7 +1112,18 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         if let Ok(h) = hwnd {
             if !h.is_invalid() {
                 unsafe { let _ = ShowWindow(h, SW_SHOW); }
-                start_background_scans(h);
+                let focus = unsafe {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
+                        let p = PointI::new(pt.x, pt.y);
+                        if RectI::new(0, 0, w, h_px).contains_pt(p.x, p.y) { Some(p) } else { None }
+                    } else {
+                        None
+                    }
+                };
+                // Zero-copy Arc clone for QR scanning on each monitor.
+                spawn_qr_scan(h, frame_arc.clone(), shared_cancel.clone());
+                ocr_jobs.push((h.0 as isize, frame_arc, focus));
                 hwnds.push(h);
             } else {
                 unsafe { drop(Box::from_raw(ptr)); }
@@ -1015,6 +1132,48 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
             unsafe { drop(Box::from_raw(ptr)); }
         }
     }
+
+    // Strict cursor-monitor-first OCR queue: frames are sorted with the cursor monitor at index 0,
+    // so running them in order on one coordinator thread guarantees secondary monitors never race
+    // ahead of the user's active screen on the worker mutex.
+    if !ocr_jobs.is_empty() {
+        let cancel = shared_cancel.clone();
+        std::thread::spawn(move || {
+            let opts = OcrOptions { max_side: 2048, include_characters: true, ..Default::default() };
+            for (hwnd_raw, img, focus) in ocr_jobs {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut on_partial = |doc: OcrDocument| {
+                    let boxed = Box::new(doc);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_OCR_PARTIAL,
+                            WPARAM(0),
+                            LPARAM(Box::into_raw(boxed) as isize),
+                        );
+                    }
+                };
+                let doc = match worker::recognize_raw(&img, opts, focus, Some(&mut on_partial), &cancel) {
+                    Ok(out) => out.document,
+                    Err(_) => OcrDocument::default(),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    let boxed = Box::new(doc);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            WM_APP_OCR_FINAL,
+                            WPARAM(0),
+                            LPARAM(Box::into_raw(boxed) as isize),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     if let Some(&first) = hwnds.first() {
         unsafe {
             let _ = SetForegroundWindow(first);
@@ -1030,50 +1189,20 @@ pub fn close_overlays(hwnds: &mut Vec<HWND>) {
     }
 }
 
-fn start_background_scans(hwnd: HWND) {
-    let st = unsafe { &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SurfaceState) };
-    let img_for_qr = st.frame.clone();
-    let img_for_ocr = st.frame.clone();
-    let cancel_qr = st.cancel.clone();
-    let cancel_ocr = st.cancel.clone();
+fn spawn_qr_scan(hwnd: HWND, img: Arc<RawBgraImage>, cancel: Arc<AtomicBool>) {
     let hwnd_raw = hwnd.0 as isize;
-
-    // Cursor position local to this monitor for Wave 1 cursor-first OCR streaming
-    let focus = unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
-            let p = PointI::new(pt.x, pt.y);
-            if RectI::new(0, 0, st.width, st.height).contains_pt(p.x, p.y) { Some(p) } else { None }
-        } else {
-            None
-        }
-    };
-
     std::thread::spawn(move || {
-        if cancel_qr.load(Ordering::Relaxed) { return; }
-        let codes = sts_core::qr::find_qr_codes_bgra(&img_for_qr.data, img_for_qr.width, img_for_qr.height, img_for_qr.stride);
-        if !cancel_qr.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) { return; }
+        let codes = sts_core::qr::find_qr_codes_bgra(&img.data, img.width, img.height, img.stride);
+        if !cancel.load(Ordering::Relaxed) {
             let boxed = Box::new(codes);
             unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_QR_READY, WPARAM(0), LPARAM(Box::into_raw(boxed) as isize));
-            }
-        }
-    });
-
-    std::thread::spawn(move || {
-        let opts = OcrOptions { max_side: 2048, include_characters: true, ..Default::default() };
-        let mut on_partial = |doc: OcrDocument| {
-            let boxed = Box::new(doc);
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_OCR_PARTIAL, WPARAM(0), LPARAM(Box::into_raw(boxed) as isize));
-            }
-        };
-        if let Ok(out) = worker::recognize_raw(&img_for_ocr, opts, focus, Some(&mut on_partial), &cancel_ocr) {
-            if !cancel_ocr.load(Ordering::Relaxed) {
-                let boxed = Box::new(out.document);
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_OCR_FINAL, WPARAM(0), LPARAM(Box::into_raw(boxed) as isize));
-                }
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_QR_READY,
+                    WPARAM(0),
+                    LPARAM(Box::into_raw(boxed) as isize),
+                );
             }
         }
     });
@@ -1178,7 +1307,32 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             st.invalidate_all();
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            let pt = lparam_point(lparam);
+            if !st.point_in_ui_panel(pt) && matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
+                let wi = st.find_word_at(pt, false);
+                if let Some(gi) = st.find_group_at(pt, wi) {
+                    st.dragging = false;
+                    st.start = None;
+                    st.drawing.clear();
+                    unsafe { let _ = ReleaseCapture(); }
+                    st.select_group(gi);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
+            if !st.mouse_tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme).is_ok() } {
+                    st.mouse_tracking = true;
+                }
+            }
             let pt = lparam_point(lparam);
             if !st.dragging {
                 let btn = st.hit_test_button(pt);
@@ -1309,10 +1463,20 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            st.mouse_tracking = false;
             st.hover_word = None;
+            st.hover_line = None;
+            st.hover_char = None;
             st.hover_qr = None;
             st.hover_btn = None;
             st.invalidate_all();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == COPIED_CLOSE_TIMER_ID {
+                unsafe { let _ = KillTimer(Some(hwnd), COPIED_CLOSE_TIMER_ID); }
+                st.close_all();
+            }
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -1321,6 +1485,18 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             let shift = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
             match vk {
                 0x1B => st.close_all(), // Esc
+                0x43 if ctrl => {
+                    // Ctrl+C: copy QR contents, selected text, or cropped image.
+                    if let Some(sel) = &st.selection {
+                        if sel.qr_code.is_some() {
+                            st.execute_action(ButtonAction::CopyQrContents);
+                        } else if sel.text_ready && !sel.text.trim().is_empty() {
+                            st.execute_action(ButtonAction::CopyText);
+                        } else {
+                            st.execute_action(ButtonAction::CopyImage);
+                        }
+                    }
+                }
                 0x5A if ctrl => st.undo(), // Ctrl+Z
                 0x2E | 0x08 => st.clear_selection(), // Delete / Backspace
                 0x41 => st.set_mode(SelectionMode::Smart), // A
@@ -1399,21 +1575,25 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         }
         WM_APP_OCR_FINAL => {
             let doc = unsafe { Box::from_raw(lparam.0 as *mut OcrDocument) };
-            if st.selection.is_none() && !st.dragging {
-                st.lines = doc.lines;
-                st.focused_word = None;
-                st.hover_word = None;
-                st.hover_line = None;
-                st.focused_char = 0;
-                st.keyboard_anchor = None;
-                st.hover_char = None;
-            } else {
-                let baseline = OcrDocument { text: String::new(), lines: st.lines.clone() };
-                let mut builder = OcrDocumentBuilder::new(&baseline);
-                builder.add(&doc, RectI::new(0, 0, st.width, st.height));
-                st.lines = builder.build().lines;
+            st.ocr_scanning = false;
+            st.layout_toolbar();
+            if !doc.lines.is_empty() {
+                if st.selection.is_none() && !st.dragging {
+                    st.lines = doc.lines;
+                    st.focused_word = None;
+                    st.hover_word = None;
+                    st.hover_line = None;
+                    st.focused_char = 0;
+                    st.keyboard_anchor = None;
+                    st.hover_char = None;
+                } else {
+                    let baseline = OcrDocument { text: String::new(), lines: st.lines.clone() };
+                    let mut builder = OcrDocumentBuilder::new(&baseline);
+                    builder.add(&doc, RectI::new(0, 0, st.width, st.height));
+                    st.lines = builder.build().lines;
+                }
+                st.rebuild_text_targets();
             }
-            st.rebuild_text_targets();
             st.invalidate_all();
             LRESULT(0)
         }
@@ -1589,6 +1769,11 @@ fn create_font(height: i32, weight: i32) -> HFONT {
             PCWSTR(face.as_ptr()),
         )
     }
+}
+
+#[inline]
+fn scale_px(logical: i32, dpi: u32) -> i32 {
+    ((logical as f64 * dpi as f64) / 96.0).round() as i32
 }
 
 #[inline]

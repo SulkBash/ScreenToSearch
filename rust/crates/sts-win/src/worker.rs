@@ -118,6 +118,15 @@ impl Drop for EventHandle {
     }
 }
 
+static HW_ACCEL_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hardware_acceleration(enabled: bool) {
+    let prev = HW_ACCEL_ENABLED.swap(enabled, Ordering::Relaxed);
+    if prev != enabled {
+        shutdown_worker();
+    }
+}
+
 struct WorkerClient {
     pipe: PipeHandle,
     cancel_event: Arc<EventHandle>,
@@ -159,11 +168,13 @@ impl WorkerClient {
         let pipe = PipeHandle(h_pipe);
 
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let hw_accel = if HW_ACCEL_ENABLED.load(Ordering::Relaxed) { "1" } else { "0" };
         let child = Command::new(exe)
             .arg("--ocr-worker")
             .arg(&pipe_name)
             .arg(&cancel_name)
             .arg(pid.to_string())
+            .env("SCREEN_TO_SEARCH_HW_ACCEL", hw_accel)
             .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()
             .map_err(|e| format!("spawn worker: {e}"))?;

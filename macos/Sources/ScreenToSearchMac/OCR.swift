@@ -47,32 +47,94 @@ struct OCRWord: Decodable {
 }
 
 private struct WorkerResponse: Decodable {
+    let partial: Bool?
     let words: [OCRWord]?
     let error: String?
 }
 
-/// Keeps the Python/ONNX helper warm across captures so warm requests skip the 2-4 s cold start,
-/// while the helper exits on its own after 60 s of inactivity to reclaim all model memory.
+/// Keeps the native Rust OcrHelper (or Python dev fallback) warm across captures so warm requests
+/// skip cold start, while the helper exits on its own after 60 s of inactivity to reclaim all memory.
 private final class PersistentOcrWorker: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
+    private var usingNativeHelper = false
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopLocked()
+    }
+
+    func helperURL() -> URL? {
+        if let override = ProcessInfo.processInfo.environment["SCREEN_TO_SEARCH_OCR_HELPER"],
+           FileManager.default.isExecutableFile(atPath: override) {
+            return URL(fileURLWithPath: override)
+        }
+        let packaged = OCRBridge.resources.appendingPathComponent("OcrHelper/OcrHelper")
+        return FileManager.default.isExecutableFile(atPath: packaged.path) ? packaged : nil
+    }
+
+    func isNativeHelperAvailable() -> Bool {
+        helperURL() != nil
+    }
+
+    func recognizeRaw(bytes: Data, width: Int, height: Int, stride: Int,
+                      focus: CGPoint?, onPartial: (([OCRWord]) -> Void)?) throws -> [OCRWord] {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            return try sendRawRequestLocked(bytes: bytes, width: width, height: height, stride: stride,
+                                            focus: focus, onPartial: onPartial)
+        } catch {
+            // If the worker exited on its idle timeout between captures, restart once cleanly.
+            stopLocked()
+            return try sendRawRequestLocked(bytes: bytes, width: width, height: height, stride: stride,
+                                            focus: focus, onPartial: onPartial)
+        }
+    }
 
     func recognize(imagePath: String) throws -> [OCRWord] {
         lock.lock()
         defer { lock.unlock() }
         do {
-            return try sendRequest(imagePath: imagePath)
+            return try sendPathRequestLocked(imagePath: imagePath)
         } catch {
-            // If the worker exited on its idle timeout between captures, restart once cleanly.
             stopLocked()
-            return try sendRequest(imagePath: imagePath)
+            return try sendPathRequestLocked(imagePath: imagePath)
         }
     }
 
-    private func sendRequest(imagePath: String) throws -> [OCRWord] {
+    private func sendRawRequestLocked(bytes: Data, width: Int, height: Int, stride: Int,
+                                      focus: CGPoint?, onPartial: (([OCRWord]) -> Void)?) throws -> [OCRWord] {
+        try ensureStartedLocked()
+        guard let stdin = stdinHandle, let stdout = stdoutHandle else {
+            throw NSError(domain: "ScreenToSearch", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "OCR worker pipes unavailable."])
+        }
+        var header: [String: Any] = [
+            "rawBytes": bytes.count,
+            "width": width,
+            "height": height,
+            "stride": stride,
+            "format": "bgra",
+            "stream": onPartial != nil,
+            "includeCharacters": true,
+            "maxSide": 2048,
+        ]
+        if let fp = focus {
+            header["focus"] = [Int(fp.x.rounded()), Int(fp.y.rounded())]
+        }
+        var payload = try JSONSerialization.data(withJSONObject: header)
+        payload.append(0x0A)
+        try stdin.write(contentsOf: payload)
+        try stdin.write(contentsOf: bytes)
+        return try readResponsesLocked(from: stdout, onPartial: onPartial)
+    }
+
+    private func sendPathRequestLocked(imagePath: String) throws -> [OCRWord] {
         try ensureStartedLocked()
         guard let stdin = stdinHandle, let stdout = stdoutHandle else {
             throw NSError(domain: "ScreenToSearch", code: 2,
@@ -83,16 +145,29 @@ private final class PersistentOcrWorker: @unchecked Sendable {
                           userInfo: [NSLocalizedDescriptionKey: "Invalid image path."])
         }
         try stdin.write(contentsOf: request)
-        guard let line = readLineLocked(from: stdout) else {
-            throw NSError(domain: "ScreenToSearch", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "OCR worker exited unexpectedly."])
+        return try readResponsesLocked(from: stdout, onPartial: nil)
+    }
+
+    private func readResponsesLocked(from stdout: FileHandle,
+                                     onPartial: (([OCRWord]) -> Void)?) throws -> [OCRWord] {
+        while true {
+            guard let line = readLineLocked(from: stdout) else {
+                throw NSError(domain: "ScreenToSearch", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey: "OCR worker exited unexpectedly."])
+            }
+            let response = try JSONDecoder().decode(WorkerResponse.self, from: line)
+            if let message = response.error {
+                throw NSError(domain: "ScreenToSearch", code: 4,
+                              userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            if response.partial == true {
+                if let words = response.words, !words.isEmpty {
+                    onPartial?(words)
+                }
+                continue
+            }
+            return response.words ?? []
         }
-        let response = try JSONDecoder().decode(WorkerResponse.self, from: line)
-        if let message = response.error {
-            throw NSError(domain: "ScreenToSearch", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: message])
-        }
-        return response.words ?? []
     }
 
     private func ensureStartedLocked() throws {
@@ -100,19 +175,19 @@ private final class PersistentOcrWorker: @unchecked Sendable {
             return
         }
         stopLocked()
-        let proc = Process()
-        let packaged = OCRBridge.resources.appendingPathComponent("OcrHelper/OcrHelper")
-        if FileManager.default.isExecutableFile(atPath: packaged.path) {
-            proc.executableURL = packaged
-            proc.arguments = ["--serve"]
-        } else {
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            let python = ProcessInfo.processInfo.environment["SCREEN_TO_SEARCH_PYTHON"] ?? "python3"
-            proc.arguments = [python, OCRBridge.resources.appendingPathComponent("ocr_helper.py").path, "--serve"]
+        guard let helper = helperURL() else {
+            throw NSError(domain: "ScreenToSearch", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Bundled native OcrHelper binary is missing."])
         }
+        let proc = Process()
+        proc.executableURL = helper
+        proc.arguments = ["--serve"]
+        usingNativeHelper = true
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
         environment["SCREEN_TO_SEARCH_MODEL_DIR"] = OCRBridge.resources.appendingPathComponent("models/v6").path
+        let hwAccel = UserDefaults.standard.bool(forKey: "hardwareAcceleration")
+        environment["SCREEN_TO_SEARCH_HW_ACCEL"] = hwAccel ? "1" : "0"
         proc.environment = environment
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -150,6 +225,7 @@ private final class PersistentOcrWorker: @unchecked Sendable {
         process = nil
         stdinHandle = nil
         stdoutHandle = nil
+        usingNativeHelper = false
         readBuffer.removeAll(keepingCapacity: false)
     }
 }
@@ -164,8 +240,38 @@ enum OCRBridge {
         return Bundle.main.resourceURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     }
 
-    static func recognize(_ image: CGImage) throws -> [OCRWord] {
-        // Uncompressed BMP is 10-20x faster to write than PNG for 5K Retina captures and cv2 reads it directly.
+    static func resetWorker() {
+        worker.reset()
+    }
+
+    /// Extracts raw BGRA8888 pixels directly in memory to avoid BMP encoding & disk I/O on Retina displays.
+    private static func extractBgra(_ image: CGImage) -> (Data, Int, Int, Int)? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let stride = width * 4
+        var data = Data(count: height * stride)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let ok = data.withUnsafeMutableBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
+            guard let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: stride, space: colorSpace, bitmapInfo: bitmapInfo) else {
+                return false
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? (data, width, height, stride) : nil
+    }
+
+    static func recognize(_ image: CGImage, focus: CGPoint? = nil,
+                          onPartial: (([OCRWord]) -> Void)? = nil) throws -> [OCRWord] {
+        if worker.isNativeHelperAvailable(), let (bgra, width, height, stride) = extractBgra(image) {
+            return try worker.recognizeRaw(bytes: bgra, width: width, height: height, stride: stride,
+                                           focus: focus, onPartial: onPartial)
+        }
+        // Dev fallback when running without compiled Rust OcrHelper (Python ocr_helper.py).
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bmp")
         defer { try? FileManager.default.removeItem(at: temp) }
         let bitmap = NSBitmapImageRep(cgImage: image)

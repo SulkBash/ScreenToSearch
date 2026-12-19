@@ -64,6 +64,49 @@ class OcrLifecycleTests(unittest.TestCase):
         v6_ocr._run_ocr("retry")
         self.assertIsNotNone(v6_ocr._engine)
 
+    def test_native_helper_streaming_and_idle_restart(self):
+        import io
+        import json
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(b"".join(line.encode("utf-8") + b"\n" for line in lines))
+                self._alive = True
+
+            def poll(self):
+                return None if self._alive else 0
+
+            def terminate(self):
+                self._alive = False
+
+        partial_line = json.dumps({
+            "partial": True,
+            "words": [{"text": "Near", "x": 10, "y": 20, "width": 40, "height": 18, "line": [0, 0, 0]}],
+        })
+        final_line = json.dumps({
+            "partial": False,
+            "words": [
+                {"text": "Near", "x": 10, "y": 20, "width": 40, "height": 18, "line": [0, 0, 0]},
+                {"text": "Cursor", "x": 55, "y": 20, "width": 52, "height": 18, "line": [0, 0, 0], "spaceBefore": True},
+            ],
+        })
+        # First process emits EOF (simulating 60s idle exit), second streams partial + final.
+        procs = [FakeProc([]), FakeProc([partial_line, final_line])]
+        partials = []
+        worker = v6_ocr._NativeOcrWorker()
+        with patch.object(v6_ocr.subprocess, "Popen", side_effect=procs):
+            words = worker.recognize(
+                Path("/fake/OcrHelper"),
+                "/tmp/shot.png",
+                focus=(15, 25),
+                on_partial=partials.append,
+            )
+        worker.shutdown()
+        self.assertEqual(len(partials), 1)
+        self.assertEqual([w.text for w in partials[0]], ["Near"])
+        self.assertEqual([w.text for w in words], ["Near", "Cursor"])
+
 
 if __name__ == "__main__":
     unittest.main()

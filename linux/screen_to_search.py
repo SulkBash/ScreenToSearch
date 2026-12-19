@@ -84,12 +84,21 @@ def install_desktop():
                  "word_selection.py", "v6_ocr.py", "qr_codes.py"):
         if (source / name).resolve() != (app_dir / name).resolve():
             shutil.copy2(source / name, app_dir / name)
-    from v6_ocr import model_dir
+    from v6_ocr import model_dir, native_helper_path
     model_target = app_dir / "models" / "v6"
     model_target.mkdir(parents=True, exist_ok=True)
     for name in ("PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx", "ppocrv6_small_dict.txt"):
         if (model_dir() / name).resolve() != (model_target / name).resolve():
             shutil.copy2(model_dir() / name, model_target / name)
+    helper_src = source / "OcrHelper"
+    helper_dst = app_dir / "OcrHelper"
+    if helper_src.is_dir() and helper_src.resolve() != helper_dst.resolve():
+        helper_dst.mkdir(parents=True, exist_ok=True)
+        for item in helper_src.iterdir():
+            if item.is_file():
+                shutil.copy2(item, helper_dst / item.name)
+    elif native_helper_path() is not None and helper_src.is_file() and helper_src.resolve() != helper_dst.resolve():
+        shutil.copy2(helper_src, helper_dst)
     icon = app_dir / "icon.svg"
     icon_source = source / "icon.svg"
     if not icon_source.exists():
@@ -236,10 +245,16 @@ def open_url(url):
 
 def check_dependencies():
     from desktop_backends import available_fullscreen_commands
+    from v6_ocr import native_helper_path
     ready = ocr_available()
     print("Display:", "Wayland" if os.environ.get("WAYLAND_DISPLAY") else "X11")
     print("Full-screen capture tools:", ", ".join(name for name, _ in available_fullscreen_commands()) or "none")
-    print("OCR: PP-OCRv6" if ready else "OCR: missing rapidocr, onnxruntime, or v6 models")
+    if ready and native_helper_path() is not None:
+        print("OCR: PP-OCRv6 (native Rust OcrHelper)")
+    elif ready:
+        print("OCR: PP-OCRv6 (Python RapidOCR)")
+    else:
+        print("OCR: missing native OcrHelper or rapidocr/onnxruntime, or v6 models")
     try:
         from zxingcpp import ImageView  # noqa: F401
         print("QR recognition: ZXing-C++")

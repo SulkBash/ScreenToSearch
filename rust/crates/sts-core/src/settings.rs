@@ -85,6 +85,8 @@ pub struct AppSettings {
     pub hold_milliseconds: i32,
     #[serde(default)]
     pub launch_at_sign_in: bool,
+    #[serde(default)]
+    pub hardware_acceleration: bool,
 }
 
 fn default_lang() -> String {
@@ -106,6 +108,7 @@ impl Default for AppSettings {
             shortcut_key: None,
             hold_milliseconds: default_hold(),
             launch_at_sign_in: false,
+            hardware_acceleration: false,
         }
     }
 }

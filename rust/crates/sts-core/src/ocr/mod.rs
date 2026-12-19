@@ -17,7 +17,7 @@ use ort::session::Session;
 use ort::value::TensorRef;
 use rayon::prelude::*;
 
-use crate::models::{OcrCharacter, OcrDocument, OcrLine, OcrWord, PixelBounds, PointI, RawBgraImage};
+use crate::models::{OcrCharacter, OcrDocument, OcrLine, OcrWord, PixelBounds, PointI, RawBgraImage, RectI};
 use crate::ocr::cal_rec_boxes::{build_word_boxes, TextLine, WordBox};
 use crate::ocr::geometry::{
     dilate_binary_3x3, find_outer_contours, get_mini_box, get_score_fast, sort_boxes_reading_order,
@@ -95,15 +95,42 @@ impl PreparedInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcrInitConfig {
+    pub hardware_acceleration: bool,
+}
+
+impl OcrInitConfig {
+    pub fn from_env() -> Self {
+        let hw = std::env::var("SCREEN_TO_SEARCH_HW_ACCEL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        Self { hardware_acceleration: hw }
+    }
+}
+
 pub struct OcrEngine {
     det: Session,
     rec_pool: Vec<Session>,
     keys: Vec<String>,
     norm_lut: [[f32; 256]; 3],
+    provider_name: &'static str,
 }
 
 impl OcrEngine {
     pub fn init(models_dir: &Path, ort_dylib: Option<&Path>) -> Result<Self, String> {
+        Self::init_with_config(models_dir, ort_dylib, OcrInitConfig::from_env())
+    }
+
+    pub fn execution_provider(&self) -> &'static str {
+        self.provider_name
+    }
+
+    pub fn init_with_config(
+        models_dir: &Path,
+        ort_dylib: Option<&Path>,
+        config: OcrInitConfig,
+    ) -> Result<Self, String> {
         let env_res = ORT_ENV.get_or_init(|| {
             #[cfg(target_os = "windows")]
             const LIB_NAME: &str = "onnxruntime.dll";
@@ -147,7 +174,7 @@ impl OcrEngine {
         let rec_bytes = std::fs::read(&rec_path)
             .map_err(|e| format!("Failed to read recognizer {}: {e}", rec_path.display()))?;
 
-        let build_det = || -> Result<Session, String> {
+        let build_det_cpu = || -> Result<Session, String> {
             Session::builder(env)
                 .map_err(|e| format!("det builder: {e}"))?
                 .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
@@ -166,6 +193,75 @@ impl OcrEngine {
                 .map_err(|e| format!("det ispin: {e}"))?
                 .commit_from_memory(&det_bytes)
                 .map_err(|e| format!("Failed to load detector {}: {e}", det_path.display()))
+        };
+
+        let build_det = || -> Result<(Session, &'static str), String> {
+            if config.hardware_acceleration {
+                #[cfg(target_os = "windows")]
+                {
+                    let dml_attempt = (|| -> Result<Session, String> {
+                        Session::builder(env)
+                            .map_err(|e| e.to_string())?
+                            .with_execution_providers([
+                                ort::ep::DirectML::default().build().error_on_failure(),
+                                CPU::default().with_arena_allocator(false).build(),
+                            ])
+                            .map_err(|e| e.to_string())?
+                            .with_optimization_level(GraphOptimizationLevel::Level3)
+                            .map_err(|e| e.to_string())?
+                            .with_parallel_execution(false)
+                            .map_err(|e| e.to_string())?
+                            .with_intra_threads(cores)
+                            .map_err(|e| e.to_string())?
+                            .with_inter_threads(1)
+                            .map_err(|e| e.to_string())?
+                            .with_memory_pattern(false)
+                            .map_err(|e| e.to_string())?
+                            .with_config_entry("session.intra_op.allow_spinning", "0")
+                            .map_err(|e| e.to_string())?
+                            .with_config_entry("session.inter_op.allow_spinning", "0")
+                            .map_err(|e| e.to_string())?
+                            .commit_from_memory(&det_bytes)
+                            .map_err(|e| e.to_string())
+                    })();
+                    if let Ok(sess) = dml_attempt {
+                        return Ok((sess, "DirectML"));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let coreml_attempt = (|| -> Result<Session, String> {
+                        Session::builder(env)
+                            .map_err(|e| e.to_string())?
+                            .with_execution_providers([
+                                ort::ep::CoreML::default()
+                                    .with_compute_units(ort::ep::coreml::ComputeUnits::CPUAndNeuralEngine)
+                                    .build()
+                                    .error_on_failure(),
+                                CPU::default().with_arena_allocator(false).build(),
+                            ])
+                            .map_err(|e| e.to_string())?
+                            .with_optimization_level(GraphOptimizationLevel::Level3)
+                            .map_err(|e| e.to_string())?
+                            .with_intra_threads(cores)
+                            .map_err(|e| e.to_string())?
+                            .with_inter_threads(1)
+                            .map_err(|e| e.to_string())?
+                            .with_memory_pattern(false)
+                            .map_err(|e| e.to_string())?
+                            .with_config_entry("session.intra_op.allow_spinning", "0")
+                            .map_err(|e| e.to_string())?
+                            .with_config_entry("session.inter_op.allow_spinning", "0")
+                            .map_err(|e| e.to_string())?
+                            .commit_from_memory(&det_bytes)
+                            .map_err(|e| e.to_string())
+                    })();
+                    if let Ok(sess) = coreml_attempt {
+                        return Ok((sess, "CoreML"));
+                    }
+                }
+            }
+            Ok((build_det_cpu()?, "CPU"))
         };
 
         let build_rec = || -> Result<Session, String> {
@@ -190,23 +286,23 @@ impl OcrEngine {
         };
 
         // Initialize detector, keys, and all recognizer worker sessions concurrently across cores.
-        let (det, rec_pool, keys) = std::thread::scope(|s| -> Result<(Session, Vec<Session>, Vec<String>), String> {
+        let ((det, provider_name), rec_pool, keys) = std::thread::scope(|s| -> Result<((Session, &'static str), Vec<Session>, Vec<String>), String> {
             let det_h = s.spawn(build_det);
             let keys_h = s.spawn(|| load_keys(&keys_path));
             let rec_handles: Vec<_> = (0..rec_workers).map(|_| s.spawn(build_rec)).collect();
 
-            let det = det_h.join().map_err(|_| "det init panicked".to_string())??;
+            let det_pair = det_h.join().map_err(|_| "det init panicked".to_string())??;
             let keys = keys_h.join().map_err(|_| "keys init panicked".to_string())??;
             let mut pool = Vec::with_capacity(rec_workers);
             for h in rec_handles {
                 pool.push(h.join().map_err(|_| "rec init panicked".to_string())??);
             }
-            Ok((det, pool, keys))
+            Ok((det_pair, pool, keys))
         })?;
 
         let norm_lut = build_norm_lut([127.5, 127.5, 127.5], [127.5, 127.5, 127.5]);
 
-        Ok(Self { det, rec_pool, keys, norm_lut })
+        Ok(Self { det, rec_pool, keys, norm_lut, provider_name })
     }
 
     pub fn default_models_dir() -> PathBuf {
@@ -237,6 +333,77 @@ impl OcrEngine {
         }
 
         let start = Instant::now();
+
+        // On 4K / 5K / ultrawide screens, shrinking the entire frame to max_side=2048 can lose small
+        // 9-11pt UI text. Run an instant native-resolution pass around the cursor first (Wave 0) when
+        // streaming is enabled, then detect across overlapping high-res tiles so small text stays sharp.
+        let use_high_res_tiles = options.max_side > 0 && (src.width > 2400 || src.height > 2000);
+        if use_high_res_tiles {
+            if let (Some(fp), Some(cb)) = (focus, on_partial.as_mut()) {
+                let frame = RectI::new(0, 0, src.width as i32, src.height as i32);
+                let focus_rect = RectI::new(fp.x - 640, fp.y - 360, 1280, 720).intersect(frame);
+                if focus_rect.width >= 64 && focus_rect.height >= 64 {
+                    if let Ok(focus_crop) = src.crop(focus_rect, None, false) {
+                        let focus_opts = OcrOptions { max_side: 1280, ..options };
+                        if let Ok(mut focus_out) = self.recognize_single_pass(&focus_crop, focus_opts, None, None, cancel) {
+                            if !focus_out.document.lines.is_empty() && !cancel.load(Ordering::Relaxed) {
+                                offset_document(&mut focus_out.document, focus_rect.x as f64, focus_rect.y as f64);
+                                cb(focus_out.document);
+                            }
+                        }
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("CANCELED".into());
+                }
+            }
+
+            let boxes = self.detect_boxes_tiled(src, options, cancel)?;
+            let db_net_ms = start.elapsed().as_secs_f32() * 1000.0;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("CANCELED".into());
+            }
+
+            let identity_prep = PreparedInput {
+                image: src.clone(),
+                scale: ScaleParam {
+                    src_width: src.width as i32,
+                    src_height: src.height as i32,
+                    dst_width: src.width as i32,
+                    dst_height: src.height as i32,
+                    scale_width: 1.0,
+                    scale_height: 1.0,
+                },
+                letterbox_top: 0,
+                bound_ratio_w: 1.0,
+                bound_ratio_h: 1.0,
+                origin_w: src.width as i32,
+                origin_h: src.height as i32,
+            };
+            return self.recognize_detected_boxes(
+                &identity_prep,
+                boxes,
+                options,
+                focus,
+                on_partial,
+                cancel,
+                start,
+                db_net_ms,
+            );
+        }
+
+        self.recognize_single_pass(src, options, focus, on_partial, cancel)
+    }
+
+    fn recognize_single_pass(
+        &mut self,
+        src: &RawBgraImage,
+        options: OcrOptions,
+        focus: Option<PointI>,
+        on_partial: Option<&mut dyn FnMut(OcrDocument)>,
+        cancel: &AtomicBool,
+    ) -> Result<OcrOutcome, String> {
+        let start = Instant::now();
         let prep = prepare_input(src, options.max_side);
 
         // 1. Detection
@@ -245,6 +412,22 @@ impl OcrEngine {
         if cancel.load(Ordering::Relaxed) {
             return Err("CANCELED".into());
         }
+
+        self.recognize_detected_boxes(&prep, boxes, options, focus, on_partial, cancel, start, db_net_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recognize_detected_boxes(
+        &mut self,
+        prep: &PreparedInput,
+        boxes: Vec<([PointI; 4], f32)>,
+        options: OcrOptions,
+        focus: Option<PointI>,
+        mut on_partial: Option<&mut dyn FnMut(OcrDocument)>,
+        cancel: &AtomicBool,
+        start: Instant,
+        db_net_ms: f32,
+    ) -> Result<OcrOutcome, String> {
 
         // 2. Crop & rectify each detected line in parallel
         let crops: Vec<(RawBgraImage, CropContext, [PointI; 4], f32)> = boxes
@@ -398,6 +581,53 @@ impl OcrEngine {
 
         sort_boxes_reading_order(&mut boxes);
         Ok(boxes)
+    }
+
+    fn detect_boxes_tiled(
+        &mut self,
+        src: &RawBgraImage,
+        options: OcrOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<([PointI; 4], f32)>, String> {
+        let w = src.width as i32;
+        let h = src.height as i32;
+        let cols = ((w + 2199) / 2200).clamp(1, 3);
+        let rows = ((h + 1599) / 1600).clamp(1, 2);
+        let overlap = 160;
+        let tile_w = (w + overlap * (cols - 1) + cols - 1) / cols;
+        let tile_h = (h + overlap * (rows - 1) + rows - 1) / rows;
+        let tile_opts = OcrOptions { max_side: 1600, ..options };
+
+        let mut all_boxes: Vec<([PointI; 4], f32)> = Vec::new();
+        for ry in 0..rows {
+            let y0 = if ry == rows - 1 { (h - tile_h).max(0) } else { ry * (tile_h - overlap) };
+            let th = tile_h.min(h - y0);
+            for cx in 0..cols {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("CANCELED".into());
+                }
+                let x0 = if cx == cols - 1 { (w - tile_w).max(0) } else { cx * (tile_w - overlap) };
+                let tw = tile_w.min(w - x0);
+                let rect = RectI::new(x0, y0, tw, th);
+                let Ok(tile_img) = src.crop(rect, None, false) else {
+                    continue;
+                };
+                let prep = prepare_input(&tile_img, tile_opts.max_side);
+                let tile_boxes = self.detect_boxes(&prep, tile_opts, cancel)?;
+                for (mut quad, score) in tile_boxes {
+                    prep.map_quad(&mut quad);
+                    for p in &mut quad {
+                        p.x = (p.x + x0).clamp(0, w);
+                        p.y = (p.y + y0).clamp(0, h);
+                    }
+                    all_boxes.push((quad, score));
+                }
+            }
+        }
+
+        let mut deduped = dedup_tiled_boxes(all_boxes);
+        sort_boxes_reading_order(&mut deduped);
+        Ok(deduped)
     }
 
     fn recognize_subset(
@@ -775,6 +1005,64 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
         .collect::<Vec<_>>()
         .join("\r\n");
     OcrDocument { text: full_text, lines: merged }
+}
+
+fn offset_document(doc: &mut OcrDocument, dx: f64, dy: f64) {
+    for line in &mut doc.lines {
+        line.bounds = line.bounds.offset(dx, dy);
+        for word in &mut line.words {
+            word.bounds = word.bounds.offset(dx, dy);
+            if let Some(chars) = &mut word.characters {
+                for ch in chars {
+                    ch.bounds = ch.bounds.offset(dx, dy);
+                }
+            }
+        }
+    }
+}
+
+fn quad_rect(q: &[PointI; 4]) -> RectI {
+    let l = q.iter().map(|p| p.x).min().unwrap_or(0);
+    let t = q.iter().map(|p| p.y).min().unwrap_or(0);
+    let r = q.iter().map(|p| p.x).max().unwrap_or(0);
+    let b = q.iter().map(|p| p.y).max().unwrap_or(0);
+    RectI::from_ltrb(l, t, r, b)
+}
+
+fn dedup_tiled_boxes(mut boxes: Vec<([PointI; 4], f32)>) -> Vec<([PointI; 4], f32)> {
+    // Prefer larger, higher-confidence boxes when a seam splits or duplicates a line.
+    boxes.sort_by(|a, b| {
+        let ra = quad_rect(&a.0);
+        let rb = quad_rect(&b.0);
+        let aa = (ra.width as i64) * (ra.height as i64);
+        let ab = (rb.width as i64) * (rb.height as i64);
+        let sa = (a.1 as f64) * (aa as f64).sqrt();
+        let sb = (b.1 as f64) * (ab as f64).sqrt();
+        sb.total_cmp(&sa)
+    });
+    let mut kept: Vec<([PointI; 4], f32, RectI)> = Vec::with_capacity(boxes.len());
+    for (quad, score) in boxes {
+        let r = quad_rect(&quad);
+        let area = (r.width as i64) * (r.height as i64);
+        if area <= 0 {
+            continue;
+        }
+        let dup = kept.iter().any(|(_, _, kr)| {
+            let inter = kr.intersect(r);
+            let ia = (inter.width as i64) * (inter.height as i64);
+            if ia <= 0 {
+                return false;
+            }
+            let k_area = (kr.width as i64) * (kr.height as i64);
+            let min_a = area.min(k_area);
+            let union_a = area + k_area - ia;
+            ia * 100 >= min_a * 60 || (union_a > 0 && ia * 100 >= union_a * 45)
+        });
+        if !dup {
+            kept.push((quad, score, r));
+        }
+    }
+    kept.into_iter().map(|(q, s, _)| (q, s)).collect()
 }
 
 fn load_keys(path: &Path) -> Result<Vec<String>, String> {

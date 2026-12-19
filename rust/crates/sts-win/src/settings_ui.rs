@@ -8,24 +8,26 @@ use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    Ellipse, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect, LineTo,
+    MonitorFromPoint, MoveToEx, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetSystemMetrics,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     GetWindowLongPtrW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MF_CHECKED,
-    MF_STRING, MF_UNCHECKED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    MF_CHECKED, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP,
 };
 
 use crate::hooks;
@@ -37,12 +39,18 @@ const LOGO_PNG: &[u8] = include_bytes!("../../../../assets/ScreenToSearch.png");
 pub const WM_APP_SETTINGS_UPDATED: u32 = 0x8000 + 40;
 pub const WM_APP_RECORDING_CHANGED: u32 = 0x8000 + 41;
 
-const WIN_W: i32 = 690;
-const WIN_H: i32 = 440;
+// Logical dimensions at 96 DPI (100% scale).
+const LOGICAL_W: i32 = 690;
+const LOGICAL_H: i32 = 468;
 
 #[inline]
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[inline]
+fn scale_px(logical: i32, dpi: u32) -> i32 {
+    ((logical as f64 * dpi as f64) / 96.0).round() as i32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,11 +63,13 @@ enum HitZone {
     StartupToggle,
     SearchDrop,
     LangDrop,
+    HwAccelToggle,
 }
 
 struct SettingsState {
     hwnd: HWND,
     host_hwnd: HWND,
+    dpi: u32,
     settings: AppSettings,
     startup_enabled: bool,
     recording: bool,
@@ -76,11 +86,14 @@ struct SettingsState {
 }
 
 impl SettingsState {
-    fn new(host_hwnd: HWND, settings: AppSettings) -> Self {
-        let logo_dib = decode_logo_dib();
+    fn new(host_hwnd: HWND, settings: AppSettings, dpi: u32) -> Self {
+        let dpi = dpi.max(96);
+        let logo_size = scale_px(32, dpi).max(16) as u32;
+        let logo_dib = decode_logo_dib(logo_size);
         Self {
             hwnd: HWND::default(),
             host_hwnd,
+            dpi,
             settings,
             startup_enabled: startup_is_enabled(),
             recording: false,
@@ -89,34 +102,73 @@ impl SettingsState {
             hover: None,
             dragging_slider: false,
             logo_dib,
-            f_title: make_font(24, FW_SEMIBOLD.0 as i32),
-            f_section: make_font(19, FW_SEMIBOLD.0 as i32),
-            f_label: make_font(13, FW_SEMIBOLD.0 as i32),
-            f_body: make_font(14, FW_NORMAL.0 as i32),
-            f_small: make_font(12, FW_NORMAL.0 as i32),
+            f_title: make_font(scale_px(24, dpi), FW_SEMIBOLD.0 as i32),
+            f_section: make_font(scale_px(19, dpi), FW_SEMIBOLD.0 as i32),
+            f_label: make_font(scale_px(13, dpi), FW_SEMIBOLD.0 as i32),
+            f_body: make_font(scale_px(14, dpi), FW_NORMAL.0 as i32),
+            f_small: make_font(scale_px(12, dpi), FW_NORMAL.0 as i32),
         }
     }
 
-    fn rect_min() -> RectI { RectI::new(WIN_W - 92, 0, 46, 44) }
-    fn rect_close() -> RectI { RectI::new(WIN_W - 46, 0, 46, 44) }
-    fn rect_left_card() -> RectI { RectI::new(22, 58, 315, 360) }
-    fn rect_right_card() -> RectI { RectI::new(353, 58, 315, 360) }
-    fn rect_remove() -> RectI { RectI::new(245, 128, 72, 28) }
-    fn rect_record() -> RectI { RectI::new(42, 164, 275, 40) }
-    fn rect_slider() -> RectI { RectI::new(42, 268, 275, 28) }
-    fn rect_toggle_row() -> RectI { RectI::new(42, 336, 275, 44) }
-    fn rect_search_drop() -> RectI { RectI::new(373, 212, 275, 40) }
-    fn rect_lang_drop() -> RectI { RectI::new(373, 294, 275, 40) }
+    #[inline]
+    fn s(&self, v: i32) -> i32 {
+        scale_px(v, self.dpi)
+    }
+
+    #[inline]
+    fn sr(&self, x: i32, y: i32, w: i32, h: i32) -> RectI {
+        RectI::new(self.s(x), self.s(y), self.s(w), self.s(h))
+    }
+
+    fn win_w(&self) -> i32 { self.s(LOGICAL_W) }
+    fn win_h(&self) -> i32 { self.s(LOGICAL_H) }
+
+    fn update_dpi(&mut self, new_dpi: u32) {
+        let new_dpi = new_dpi.max(96);
+        if new_dpi == self.dpi {
+            return;
+        }
+        self.dpi = new_dpi;
+        unsafe {
+            if let Some((bmp, _, _)) = self.logo_dib.take() {
+                let _ = DeleteObject(bmp.into());
+            }
+            let _ = DeleteObject(self.f_title.into());
+            let _ = DeleteObject(self.f_section.into());
+            let _ = DeleteObject(self.f_label.into());
+            let _ = DeleteObject(self.f_body.into());
+            let _ = DeleteObject(self.f_small.into());
+        }
+        self.logo_dib = decode_logo_dib(self.s(32).max(16) as u32);
+        self.f_title = make_font(self.s(24), FW_SEMIBOLD.0 as i32);
+        self.f_section = make_font(self.s(19), FW_SEMIBOLD.0 as i32);
+        self.f_label = make_font(self.s(13), FW_SEMIBOLD.0 as i32);
+        self.f_body = make_font(self.s(14), FW_NORMAL.0 as i32);
+        self.f_small = make_font(self.s(12), FW_NORMAL.0 as i32);
+    }
+
+    fn rect_min(&self) -> RectI { self.sr(LOGICAL_W - 92, 0, 46, 44) }
+    fn rect_close(&self) -> RectI { self.sr(LOGICAL_W - 46, 0, 46, 44) }
+    fn rect_left_card(&self) -> RectI { self.sr(22, 58, 315, 388) }
+    fn rect_right_card(&self) -> RectI { self.sr(353, 58, 315, 388) }
+    fn rect_remove(&self) -> RectI { self.sr(245, 128, 72, 28) }
+    fn rect_record(&self) -> RectI { self.sr(42, 164, 275, 40) }
+    fn rect_slider(&self) -> RectI { self.sr(42, 268, 275, 28) }
+    fn rect_toggle_row(&self) -> RectI { self.sr(42, 344, 275, 44) }
+    fn rect_search_drop(&self) -> RectI { self.sr(373, 206, 275, 40) }
+    fn rect_lang_drop(&self) -> RectI { self.sr(373, 286, 275, 40) }
+    fn rect_hw_accel_row(&self) -> RectI { self.sr(373, 356, 275, 44) }
 
     fn hit_test(&self, pt: PointI) -> Option<HitZone> {
-        if Self::rect_close().contains_pt(pt.x, pt.y) { return Some(HitZone::Close); }
-        if Self::rect_min().contains_pt(pt.x, pt.y) { return Some(HitZone::Minimize); }
-        if Self::rect_remove().contains_pt(pt.x, pt.y) { return Some(HitZone::ShortcutRemove); }
-        if Self::rect_record().contains_pt(pt.x, pt.y) { return Some(HitZone::ShortcutRecord); }
-        if Self::rect_slider().contains_pt(pt.x, pt.y) { return Some(HitZone::Slider); }
-        if Self::rect_toggle_row().contains_pt(pt.x, pt.y) { return Some(HitZone::StartupToggle); }
-        if Self::rect_search_drop().contains_pt(pt.x, pt.y) { return Some(HitZone::SearchDrop); }
-        if Self::rect_lang_drop().contains_pt(pt.x, pt.y) { return Some(HitZone::LangDrop); }
+        if self.rect_close().contains_pt(pt.x, pt.y) { return Some(HitZone::Close); }
+        if self.rect_min().contains_pt(pt.x, pt.y) { return Some(HitZone::Minimize); }
+        if self.rect_remove().contains_pt(pt.x, pt.y) { return Some(HitZone::ShortcutRemove); }
+        if self.rect_record().contains_pt(pt.x, pt.y) { return Some(HitZone::ShortcutRecord); }
+        if self.rect_slider().contains_pt(pt.x, pt.y) { return Some(HitZone::Slider); }
+        if self.rect_toggle_row().contains_pt(pt.x, pt.y) { return Some(HitZone::StartupToggle); }
+        if self.rect_search_drop().contains_pt(pt.x, pt.y) { return Some(HitZone::SearchDrop); }
+        if self.rect_lang_drop().contains_pt(pt.x, pt.y) { return Some(HitZone::LangDrop); }
+        if self.rect_hw_accel_row().contains_pt(pt.x, pt.y) { return Some(HitZone::HwAccelToggle); }
         None
     }
 
@@ -158,8 +210,8 @@ impl SettingsState {
     }
 
     fn set_slider_from_x(&mut self, x: i32) {
-        let r = Self::rect_slider();
-        let pad = 10;
+        let r = self.rect_slider();
+        let pad = self.s(10);
         let usable = (r.width - pad * 2).max(1);
         let ratio = ((x - (r.x + pad)) as f64 / usable as f64).clamp(0.0, 1.0);
         let raw = 200.0 + ratio * 800.0;
@@ -173,8 +225,8 @@ impl SettingsState {
 
     fn show_dropdown(&mut self, zone: HitZone) {
         let (rect, items, current_code) = match zone {
-            HitZone::SearchDrop => (Self::rect_search_drop(), SEARCH_ENGINES, self.settings.search_engine.as_str()),
-            HitZone::LangDrop => (Self::rect_lang_drop(), LANGUAGES, self.settings.language.as_str()),
+            HitZone::SearchDrop => (self.rect_search_drop(), SEARCH_ENGINES, self.settings.search_engine.as_str()),
+            HitZone::LangDrop => (self.rect_lang_drop(), LANGUAGES, self.settings.language.as_str()),
             _ => return,
         };
         unsafe {
@@ -184,7 +236,7 @@ impl SettingsState {
                 let wide = to_wide(name);
                 let _ = AppendMenuW(menu, flags, idx + 1, PCWSTR(wide.as_ptr()));
             }
-            let mut pt = POINT { x: rect.left(), y: rect.bottom() + 2 };
+            let mut pt = POINT { x: rect.left(), y: rect.bottom() + self.s(2) };
             let _ = ClientToScreen(self.hwnd, &mut pt);
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, Some(0), self.hwnd, None);
@@ -204,13 +256,15 @@ impl SettingsState {
     }
 
     fn paint(&self, hdc: HDC) {
+        let win_w = self.win_w();
+        let win_h = self.win_h();
         unsafe {
             let mem = CreateCompatibleDC(Some(hdc));
-            let bmp = CreateCompatibleBitmap(hdc, WIN_W, WIN_H);
+            let bmp = CreateCompatibleBitmap(hdc, win_w, win_h);
             let old_bmp = SelectObject(mem, bmp.into());
 
             // Window background
-            let full = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            let full = RECT { left: 0, top: 0, right: win_w, bottom: win_h };
             let bg = CreateSolidBrush(COLORREF(rgb(11, 14, 19)));
             let _ = FillRect(mem, &full, bg);
             let _ = DeleteObject(bg.into());
@@ -218,30 +272,30 @@ impl SettingsState {
             let _ = SetBkMode(mem, TRANSPARENT);
 
             // Title bar text & caption buttons
-            draw_text(mem, "Settings", RectI::new(28, 6, 220, 34), self.f_title, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            self.draw_caption_btn(mem, Self::rect_min(), false, self.hover == Some(HitZone::Minimize));
-            self.draw_caption_btn(mem, Self::rect_close(), true, self.hover == Some(HitZone::Close));
+            draw_text(mem, "Settings", self.sr(28, 6, 220, 34), self.f_title, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            self.draw_caption_btn(mem, self.rect_min(), false, self.hover == Some(HitZone::Minimize));
+            self.draw_caption_btn(mem, self.rect_close(), true, self.hover == Some(HitZone::Close));
 
             // Two rounded cards
-            draw_round_box(mem, Self::rect_left_card(), 14, rgb(21, 27, 35), rgb(40, 51, 65));
-            draw_round_box(mem, Self::rect_right_card(), 14, rgb(21, 27, 35), rgb(40, 51, 65));
+            draw_round_box(mem, self.rect_left_card(), self.s(14), rgb(21, 27, 35), rgb(40, 51, 65));
+            draw_round_box(mem, self.rect_right_card(), self.s(14), rgb(21, 27, 35), rgb(40, 51, 65));
 
             // Left Card: Activation
-            draw_text(mem, "Activation", RectI::new(42, 78, 200, 28), self.f_section, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Activation", self.sr(42, 78, 200, 28), self.f_section, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             if let Some((logo_bmp, lw, lh)) = self.logo_dib {
                 let ldc = CreateCompatibleDC(Some(mem));
                 let ol = SelectObject(ldc, logo_bmp.into());
-                let _ = BitBlt(mem, 285, 76, lw, lh, Some(ldc), 0, 0, SRCCOPY);
+                let _ = BitBlt(mem, self.s(285), self.s(76), lw, lh, Some(ldc), 0, 0, SRCCOPY);
                 SelectObject(ldc, ol);
                 let _ = DeleteDC(ldc);
             }
 
-            draw_text(mem, "Shortcut key", RectI::new(42, 132, 160, 22), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Shortcut key", self.sr(42, 132, 160, 22), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let remove_enabled = !self.recording && self.settings.shortcut.is_enabled();
             let remove_bg = if !remove_enabled { rgb(24, 30, 39) } else if self.hover == Some(HitZone::ShortcutRemove) { rgb(34, 46, 60) } else { rgb(27, 34, 44) };
             let remove_border = if remove_enabled && self.hover == Some(HitZone::ShortcutRemove) { rgb(102, 135, 183) } else { rgb(53, 65, 81) };
-            draw_round_box(mem, Self::rect_remove(), 9, remove_bg, remove_border);
-            draw_text(mem, "Remove", Self::rect_remove(), self.f_small, if remove_enabled { rgb(242, 246, 252) } else { rgb(115, 126, 140) }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_round_box(mem, self.rect_remove(), self.s(9), remove_bg, remove_border);
+            draw_text(mem, "Remove", self.rect_remove(), self.f_small, if remove_enabled { rgb(242, 246, 252) } else { rgb(115, 126, 140) }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             let rec_label = if self.recording {
                 self.pending_shortcut.map(|s| s.display_name()).unwrap_or_else(|| "Press shortcut…".into())
@@ -252,54 +306,62 @@ impl SettingsState {
             };
             let rec_bg = if self.hover == Some(HitZone::ShortcutRecord) || self.recording { rgb(34, 46, 60) } else { rgb(27, 34, 44) };
             let rec_border = if self.recording { rgb(135, 174, 238) } else if self.hover == Some(HitZone::ShortcutRecord) { rgb(102, 135, 183) } else { rgb(53, 65, 81) };
-            draw_round_box(mem, Self::rect_record(), 9, rec_bg, rec_border);
-            draw_text(mem, &rec_label, Self::rect_record().inflate(-8, 0), self.f_label, rgb(242, 246, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_round_box(mem, self.rect_record(), self.s(9), rec_bg, rec_border);
+            draw_text(mem, &rec_label, self.rect_record().inflate(-self.s(8), 0), self.f_label, rgb(242, 246, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             if let Some(msg) = &self.status_msg {
-                draw_text(mem, msg, RectI::new(42, 208, 275, 28), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_WORDBREAK);
+                draw_text(mem, msg, self.sr(42, 208, 275, 28), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_WORDBREAK);
             }
 
             // Hold duration + Slider
-            draw_text(mem, "Hold duration", RectI::new(42, 244, 170, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Hold duration", self.sr(42, 244, 170, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let ms_text = format!("{} ms", self.settings.hold_milliseconds);
-            draw_text(mem, &ms_text, RectI::new(220, 244, 97, 20), self.f_small, rgb(156, 195, 255), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            self.draw_slider(mem, Self::rect_slider());
+            draw_text(mem, &ms_text, self.sr(220, 244, 97, 20), self.f_small, rgb(156, 195, 255), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            self.draw_slider(mem, self.rect_slider());
 
-            // Divider
-            let div = RECT { left: 42, top: 316, right: 317, bottom: 317 };
+            // Left Divider
+            let div = RECT { left: self.s(42), top: self.s(322), right: self.s(317), bottom: self.s(322) + 1.max(self.s(1)) };
             let div_br = CreateSolidBrush(COLORREF(rgb(44, 57, 73)));
             let _ = FillRect(mem, &div, div_br);
-            let _ = DeleteObject(div_br.into());
 
             // Launch at sign-in toggle
-            self.draw_toggle(mem, RectI::new(42, 345, 43, 25), self.startup_enabled);
-            draw_text(mem, "Launch at sign-in", RectI::new(98, 338, 220, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text(mem, "Keep the app ready in the tray", RectI::new(98, 359, 220, 18), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            self.draw_toggle(mem, self.sr(42, 353, 43, 25), self.startup_enabled);
+            draw_text(mem, "Launch at sign-in", self.sr(98, 346, 220, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Keep the app ready in the tray", self.sr(98, 367, 220, 18), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Right Card: Text and search
-            draw_text(mem, "Text and search", RectI::new(373, 78, 260, 28), self.f_section, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text(mem, "Read text with", RectI::new(373, 126, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            draw_text(mem, "Automatic multilingual OCR (PP-OCRv6)", RectI::new(373, 150, 275, 20), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Text and search", self.sr(373, 78, 260, 28), self.f_section, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Read text with", self.sr(373, 122, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Automatic multilingual OCR (PP-OCRv6)", self.sr(373, 146, 275, 20), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            draw_text(mem, "Search with", RectI::new(373, 186, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Search with", self.sr(373, 180, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let search_name = SEARCH_ENGINES.iter().find(|x| x.1 == self.settings.search_engine).map_or("Google", |x| x.0);
-            self.draw_dropdown(mem, Self::rect_search_drop(), search_name, self.hover == Some(HitZone::SearchDrop));
+            self.draw_dropdown(mem, self.rect_search_drop(), search_name, self.hover == Some(HitZone::SearchDrop));
 
-            draw_text(mem, "Translate to", RectI::new(373, 268, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Translate to", self.sr(373, 260, 260, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let lang_name = LANGUAGES.iter().find(|x| x.1 == self.settings.language).map_or("English", |x| x.0);
-            self.draw_dropdown(mem, Self::rect_lang_drop(), lang_name, self.hover == Some(HitZone::LangDrop));
+            self.draw_dropdown(mem, self.rect_lang_drop(), lang_name, self.hover == Some(HitZone::LangDrop));
+
+            // Right Divider + Hardware Acceleration toggle
+            let rdiv = RECT { left: self.s(373), top: self.s(340), right: self.s(648), bottom: self.s(340) + 1.max(self.s(1)) };
+            let _ = FillRect(mem, &rdiv, div_br);
+            let _ = DeleteObject(div_br.into());
+
+            self.draw_toggle(mem, self.sr(373, 365, 43, 25), self.settings.hardware_acceleration);
+            draw_text(mem, "GPU acceleration", self.sr(429, 358, 220, 20), self.f_label, rgb(198, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem, "Use DirectML when supported", self.sr(429, 379, 220, 18), self.f_small, rgb(146, 157, 173), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Window outer border
             let pen = CreatePen(PS_SOLID, 1, COLORREF(rgb(40, 51, 65)));
             let hollow = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::HOLLOW_BRUSH);
             let op = SelectObject(mem, pen.into());
             let ob = SelectObject(mem, hollow);
-            let _ = windows::Win32::Graphics::Gdi::Rectangle(mem, 0, 0, WIN_W, WIN_H);
+            let _ = windows::Win32::Graphics::Gdi::Rectangle(mem, 0, 0, win_w, win_h);
             SelectObject(mem, op);
             SelectObject(mem, ob);
             let _ = DeleteObject(pen.into());
 
-            let _ = BitBlt(hdc, 0, 0, WIN_W, WIN_H, Some(mem), 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, win_w, win_h, Some(mem), 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem);
@@ -319,18 +381,19 @@ impl SettingsState {
             let wr = RECT { left: r.left(), top: r.top(), right: r.right(), bottom: r.bottom() };
             let _ = FillRect(hdc, &wr, br);
             let _ = DeleteObject(br.into());
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(rgb(242, 246, 252)));
+            let pen = CreatePen(PS_SOLID, self.s(1).max(1), COLORREF(rgb(242, 246, 252)));
             let op = SelectObject(hdc, pen.into());
             let cx = r.x + r.width / 2;
             let cy = r.y + r.height / 2;
+            let d = self.s(5).max(4);
             if is_close {
-                let _ = MoveToEx(hdc, cx - 5, cy - 5, None);
-                let _ = LineTo(hdc, cx + 6, cy + 6);
-                let _ = MoveToEx(hdc, cx + 5, cy - 5, None);
-                let _ = LineTo(hdc, cx - 6, cy + 6);
+                let _ = MoveToEx(hdc, cx - d, cy - d, None);
+                let _ = LineTo(hdc, cx + d + 1, cy + d + 1);
+                let _ = MoveToEx(hdc, cx + d, cy - d, None);
+                let _ = LineTo(hdc, cx - d - 1, cy + d + 1);
             } else {
-                let _ = MoveToEx(hdc, cx - 5, cy, None);
-                let _ = LineTo(hdc, cx + 6, cy);
+                let _ = MoveToEx(hdc, cx - d, cy, None);
+                let _ = LineTo(hdc, cx + d + 1, cy);
             }
             SelectObject(hdc, op);
             let _ = DeleteObject(pen.into());
@@ -339,21 +402,23 @@ impl SettingsState {
 
     fn draw_slider(&self, hdc: HDC, r: RectI) {
         unsafe {
-            let pad = 10;
+            let pad = self.s(10);
             let cy = r.y + r.height / 2;
+            let track_h = self.s(4).max(3);
             let track_w = (r.width - pad * 2).max(1);
             let ratio = ((self.settings.hold_milliseconds - 200) as f64 / 800.0).clamp(0.0, 1.0);
             let thumb_x = r.x + pad + (ratio * track_w as f64).round() as i32;
+            let thumb_r = self.s(9).max(6);
 
-            draw_round_box(hdc, RectI::new(r.x + pad, cy - 2, track_w, 4), 2, rgb(54, 66, 82), rgb(54, 66, 82));
-            if thumb_x > r.x + pad + 4 {
-                draw_round_box(hdc, RectI::new(r.x + pad, cy - 2, thumb_x - (r.x + pad), 4), 2, rgb(109, 164, 245), rgb(109, 164, 245));
+            draw_round_box(hdc, RectI::new(r.x + pad, cy - track_h / 2, track_w, track_h), track_h / 2, rgb(54, 66, 82), rgb(54, 66, 82));
+            if thumb_x > r.x + pad + self.s(4) {
+                draw_round_box(hdc, RectI::new(r.x + pad, cy - track_h / 2, thumb_x - (r.x + pad), track_h), track_h / 2, rgb(109, 164, 245), rgb(109, 164, 245));
             }
             let tb = CreateSolidBrush(COLORREF(rgb(236, 244, 255)));
-            let tp = CreatePen(PS_SOLID, 2, COLORREF(rgb(141, 185, 252)));
+            let tp = CreatePen(PS_SOLID, self.s(2).max(1), COLORREF(rgb(141, 185, 252)));
             let ob = SelectObject(hdc, tb.into());
             let op = SelectObject(hdc, tp.into());
-            let _ = Ellipse(hdc, thumb_x - 9, cy - 9, thumb_x + 9, cy + 9);
+            let _ = Ellipse(hdc, thumb_x - thumb_r, cy - thumb_r, thumb_x + thumb_r, cy + thumb_r);
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
             let _ = DeleteObject(tb.into());
@@ -365,12 +430,14 @@ impl SettingsState {
         unsafe {
             let track = if checked { rgb(77, 130, 213) } else { rgb(57, 68, 83) };
             draw_round_box(hdc, r, r.height / 2, track, track);
-            let tx = if checked { r.right() - 22 } else { r.left() + 3 };
+            let inset = self.s(3).max(2);
+            let knob = (r.height - inset * 2).max(8);
+            let tx = if checked { r.right() - inset - knob } else { r.left() + inset };
             let thumb = CreateSolidBrush(COLORREF(if checked { rgb(255, 255, 255) } else { rgb(220, 229, 242) }));
             let pen = CreatePen(PS_SOLID, 1, COLORREF(track));
             let ob = SelectObject(hdc, thumb.into());
             let op = SelectObject(hdc, pen.into());
-            let _ = Ellipse(hdc, tx, r.top() + 3, tx + 19, r.top() + 22);
+            let _ = Ellipse(hdc, tx, r.top() + inset, tx + knob, r.top() + inset + knob);
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
             let _ = DeleteObject(thumb.into());
@@ -382,25 +449,34 @@ impl SettingsState {
         unsafe {
             let fill = if hovered { rgb(34, 46, 60) } else { rgb(27, 34, 44) };
             let border = if hovered { rgb(102, 135, 183) } else { rgb(53, 65, 81) };
-            draw_round_box(hdc, r, 9, fill, border);
+            draw_round_box(hdc, r, self.s(9), fill, border);
             let sep = CreatePen(PS_SOLID, 1, COLORREF(rgb(48, 59, 73)));
             let op = SelectObject(hdc, sep.into());
-            let _ = MoveToEx(hdc, r.right() - 35, r.top() + 8, None);
-            let _ = LineTo(hdc, r.right() - 35, r.bottom() - 8);
+            let _ = MoveToEx(hdc, r.right() - self.s(35), r.top() + self.s(8), None);
+            let _ = LineTo(hdc, r.right() - self.s(35), r.bottom() - self.s(8));
             SelectObject(hdc, op);
             let _ = DeleteObject(sep.into());
 
-            let chev = CreatePen(PS_SOLID, 2, COLORREF(rgb(168, 182, 201)));
+            let chev = CreatePen(PS_SOLID, self.s(2).max(1), COLORREF(rgb(168, 182, 201)));
             let op2 = SelectObject(hdc, chev.into());
-            let cx = r.right() - 18;
+            let cx = r.right() - self.s(18);
             let cy = r.top() + r.height / 2;
-            let _ = MoveToEx(hdc, cx - 4, cy - 2, None);
-            let _ = LineTo(hdc, cx, cy + 2);
-            let _ = LineTo(hdc, cx + 4, cy - 2);
+            let dx = self.s(4).max(3);
+            let dy = self.s(2).max(2);
+            let _ = MoveToEx(hdc, cx - dx, cy - dy, None);
+            let _ = LineTo(hdc, cx, cy + dy);
+            let _ = LineTo(hdc, cx + dx, cy - dy);
             SelectObject(hdc, op2);
             let _ = DeleteObject(chev.into());
 
-            draw_text(hdc, text, RectI::new(r.left() + 12, r.top(), r.width - 50, r.height), self.f_body, rgb(242, 246, 252), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(
+                hdc,
+                text,
+                RectI::new(r.left() + self.s(12), r.top(), r.width - self.s(50), r.height),
+                self.f_body,
+                rgb(242, 246, 252),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
         }
     }
 }
@@ -420,13 +496,38 @@ impl Drop for SettingsState {
     }
 }
 
+fn active_monitor_dpi_and_work_area() -> (u32, RECT) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
+            dpi_x = 96;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        };
+        (dpi_x.max(96), work)
+    }
+}
+
 pub fn create_settings_window(host_hwnd: HWND, settings: AppSettings) -> HWND {
     register_class();
-    let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let x = ((sx - WIN_W) / 2).max(0);
-    let y = ((sy - WIN_H) / 2).max(0);
-    let state = Box::new(SettingsState::new(host_hwnd, settings));
+    let (dpi, work) = active_monitor_dpi_and_work_area();
+    let win_w = scale_px(LOGICAL_W, dpi);
+    let win_h = scale_px(LOGICAL_H, dpi);
+    let x = work.left + ((work.right - work.left - win_w) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - win_h) / 2).max(0);
+
+    let state = Box::new(SettingsState::new(host_hwnd, settings, dpi));
     let ptr = Box::into_raw(state);
     let class_w = to_wide(SETTINGS_CLASS);
     let title_w = to_wide("Settings");
@@ -439,8 +540,8 @@ pub fn create_settings_window(host_hwnd: HWND, settings: AppSettings) -> HWND {
             WS_POPUP,
             x,
             y,
-            WIN_W,
-            WIN_H,
+            win_w,
+            win_h,
             None,
             None,
             GetModuleHandleW(None).ok().map(Into::into),
@@ -450,6 +551,20 @@ pub fn create_settings_window(host_hwnd: HWND, settings: AppSettings) -> HWND {
     };
     if !hwnd.is_invalid() {
         unsafe {
+            let actual_dpi = GetDpiForWindow(hwnd);
+            if actual_dpi >= 96 && actual_dpi != dpi {
+                let st = &mut *ptr;
+                st.update_dpi(actual_dpi);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    st.win_w(),
+                    st.win_h(),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(20), &dark as *const _ as *const _, 4);
             let rounded: i32 = 2;
@@ -522,6 +637,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            st.update_dpi(new_dpi);
+            if lparam.0 != 0 {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        st.win_w(),
+                        st.win_h(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            st.invalidate();
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -583,8 +718,13 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                     }
                     st.invalidate();
                 }
+                Some(HitZone::HwAccelToggle) => {
+                    st.settings.hardware_acceleration = !st.settings.hardware_acceleration;
+                    st.notify_settings_changed();
+                    st.invalidate();
+                }
                 Some(z @ (HitZone::SearchDrop | HitZone::LangDrop)) => st.show_dropdown(z),
-                _ if pt.y < 44 => unsafe {
+                _ if pt.y < st.s(44) => unsafe {
                     let _ = ReleaseCapture();
                     let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
                 },
@@ -611,6 +751,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                 st.status_msg = Some("Release the key to save this shortcut.".into());
                 st.invalidate();
             }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if !st.recording && (wparam.0 & 0xFFFF) == 0x1B => {
+            hide_settings_window(hwnd);
             LRESULT(0)
         }
         WM_KEYUP | WM_SYSKEYUP if st.recording => {
@@ -683,9 +827,9 @@ fn make_font(height: i32, weight: i32) -> HFONT {
     }
 }
 
-fn decode_logo_dib() -> Option<(HBITMAP, i32, i32)> {
+fn decode_logo_dib(size: u32) -> Option<(HBITMAP, i32, i32)> {
     let dyn_img = image::load_from_memory(LOGO_PNG).ok()?;
-    let resized = dyn_img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
+    let resized = dyn_img.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     let bmi = BITMAPINFO {

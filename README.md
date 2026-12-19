@@ -76,7 +76,7 @@ Want to copy text from a screenshot, grab a line from a paused video, look up an
         <img src="docs/media/settings-preview.png" alt="Native dark Win32 Settings window preview" width="100%" />
       </p>
       <p>
-        Customize your hold shortcut and hold duration (200–1000 ms), toggle <strong>Launch at sign-in</strong>, pick your preferred search engine (Google, Bing, DuckDuckGo), and choose your translation target language.
+        Customize your hold shortcut and hold duration (200–1000 ms), toggle <strong>Launch at sign-in</strong> or <strong>GPU acceleration (DirectML)</strong>, pick your preferred search engine (Google, Bing, DuckDuckGo), and choose your translation target language.
       </p>
     </td>
   </tr>
@@ -93,7 +93,7 @@ Grab the latest prebuilt archive from the [**Releases page**](../../releases) (c
 | **Windows 10 / 11 (x64)** | `ScreenToSearch-win-x64.zip` | Hold <kbd>Caps Lock</kbd> | Rust Win32 + `sts-core` (ONNX Runtime) | Local (`rxing` / `sts-core`) | ~1.6 MB resident; OCR worker exits after 60 s |
 | **macOS 14+ (Apple Silicon)** | `ScreenToSearch-macos-arm64.zip` | Hold <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd> | Swift menu bar + Rust `OcrHelper` | Apple Vision | 0 MB OCR in host; helper exits after 60 s |
 | **macOS 14+ (Intel)** | `ScreenToSearch-macos-x64.zip` | Hold <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd> | Swift menu bar + Rust `OcrHelper` | Apple Vision | 0 MB OCR in host; helper exits after 60 s |
-| **Linux (Wayland & X11)** | `ScreenToSearch-linux.zip` | Hold <kbd>F8</kbd> (configurable) | Python GTK 3 + RapidOCR PP-OCRv6 | `zxing-cpp` | Shared engine unloads after 60 s |
+| **Linux (Wayland & X11)** | `ScreenToSearch-linux.zip` | Hold <kbd>F8</kbd> (configurable) | GTK 3 + Rust `OcrHelper` (RapidOCR fallback) | `zxing-cpp` | Helper exits after 60 s |
 
 ---
 
@@ -101,7 +101,7 @@ Grab the latest prebuilt archive from the [**Releases page**](../../releases) (c
 
 1. **Trigger a capture** — Hold your configured shortcut briefly (**350 ms** by default) to freeze every display with a darkened selection overlay, or choose **Capture** from the tray / menu bar icon.
 2. **Select anything on screen** —
-   - **Smart (`A`)** *(default)*: Click a word, drag across a passage, click a highlighted QR code, or drag from an empty area (auto-selects text if found, otherwise the image region).
+   - **Smart (`A`)** *(default)*: Click a word, double-click to select a full line/block, drag across a passage, click a highlighted QR code, or drag from an empty area (auto-selects text if found, otherwise the image region).
    - **Text (`T`)**: Click or drag across individual recognized characters for exact selections.
    - **Rectangle (`R`)**: Draw a rectangular crop box.
    - **Lasso (`L`)**: Draw a freehand contour around any subject.
@@ -116,6 +116,7 @@ Grab the latest prebuilt archive from the [**Releases page**](../../releases) (c
 | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move between recognized words (<kbd>←</kbd>/<kbd>→</kbd> step by character in Text mode) |
 | <kbd>Shift</kbd> + Arrow keys | Extend or contract a word or character selection |
 | <kbd>Enter</kbd> | Select the focused word or character |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy selected QR contents, text, or image |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the last selection |
 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Clear the current selection |
 | <kbd>Esc</kbd> | Close the capture overlay |
@@ -178,7 +179,7 @@ The Windows binary ships with built-in verification commands that emit inspectab
 2. Grant permissions when prompted:
    - **Screen & System Audio Recording** — required to capture your display via ScreenCaptureKit.
    - **Input Monitoring** — required for the global hold shortcut (defaults to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd>). If declined, **Capture now** remains available from the menu bar icon.
-3. Click the **menu bar icon** to change the hold shortcut (<kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd>, <kbd>F8</kbd>, <kbd>F9</kbd>, <kbd>F10</kbd>, or <kbd>Caps Lock</kbd>), adjust the hold duration, select your search engine and translation language, or toggle **Start at login**.
+3. Click the **menu bar icon** to change the hold shortcut (<kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Space</kbd>, <kbd>F8</kbd>, <kbd>F9</kbd>, <kbd>F10</kbd>, or <kbd>Caps Lock</kbd>), adjust the hold duration, select your search engine and translation language, toggle **Start at login**, or enable **Hardware acceleration (CoreML)**.
 
 <details>
 <summary><strong>Build <code>Screen to Search.app</code> from source (macOS)</strong></summary>
@@ -200,15 +201,17 @@ The build script compiles both the native Swift menu bar host and the native Rus
 
 ## Linux
 
-The Linux app ([`linux/screen_to_search.py`](linux/screen_to_search.py)) provides the same fullscreen darkened GTK 3 overlay across GNOME, KDE Plasma, X11 desktops, and Wayland compositors, backed by bundled PP-OCRv6 models via RapidOCR and optional local QR detection via `zxing-cpp`.
+The Linux app ([`linux/screen_to_search.py`](linux/screen_to_search.py)) provides the same fullscreen darkened GTK 3 overlay across GNOME, KDE Plasma, X11 desktops, and Wayland compositors. Release archives bundle the native Rust `OcrHelper` (`sts-ocr-helper`) + `libonnxruntime.so` and PP-OCRv6 models (falling back cleanly to Python RapidOCR in source checkouts), with optional local QR detection via `zxing-cpp`.
 
 ### Get started
 
-1. Download and extract `ScreenToSearch-linux.zip` from the [Releases page](../../releases) (or clone this repository — keep `linux/models/v6` beside the scripts).
-2. Install system packages (names vary by distro; on Debian/Ubuntu install `python3-gi`, `python3-cairo`, `python3-gi-cairo`, `gir1.2-gtk-3.0`, `gir1.2-ayatanaappindicator3-0.1`, plus `wl-clipboard` on Wayland or `xclip` and `python3-xlib` on X11) and Python dependencies:
+1. Download and extract `ScreenToSearch-linux.zip` from the [Releases page](../../releases) (or clone this repository — keep `linux/models/v6` and `linux/OcrHelper` beside the scripts).
+2. Install system packages (names vary by distro; on Debian/Ubuntu install `python3-gi`, `python3-cairo`, `python3-gi-cairo`, `gir1.2-gtk-3.0`, `gir1.2-ayatanaappindicator3-0.1`, plus `wl-clipboard` on Wayland or `xclip` and `python3-xlib` on X11) and optional QR support:
 
 ```sh
-python3 -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"
+python3 -m pip install "zxing-cpp>=3.0.0"
+# Only needed if running from a source checkout without the bundled Rust OcrHelper:
+# python3 -m pip install "rapidocr>=3.10.0" onnxruntime
 ```
 
 3. Verify your environment and register the desktop launcher:
@@ -267,7 +270,7 @@ flowchart LR
 ```
 
 - **Zero background polling:** Windows uses Win32 keyboard hooks and creates the Settings window only when opened; Linux blocks on X11 events or Wayland portals rather than polling; the hold timer runs only while the shortcut is physically held.
-- **Cursor-first progressive OCR streaming (Windows):** When you trigger capture, the overlay opens immediately via direct `BitBlt` + `CreateDIBSection`, transfers the frame over zero-copy Win32 shared-memory IPC (`CreateFileMappingW`), and streams Wave 1 word boxes around your cursor first while the multi-core LPT recognizer pool finishes the rest of the screen.
+- **Cursor-first progressive OCR streaming & 4K/HDR support:** On Windows, captures open immediately via direct `BitBlt` (or DXGI Desktop Duplication with SDR tone-mapping on HDR displays), transfer frames over zero-copy Win32 shared-memory IPC (`CreateFileMappingW`), and stream cursor-first word boxes while the multi-core LPT recognizer pool finishes the rest of the screen. On macOS, `OcrHelper` receives raw in-memory BGRA frames directly over stdin with cursor-first streaming (zero temporary disk files). On 4K and ultrawide displays, high-res overlapping tiles preserve small text and small QR codes across all platforms.
 - **Automatic memory reclamation:** On all platforms, OCR models load on demand with ONNX Runtime's CPU memory arena disabled and worker threads sleeping between jobs. After **60 seconds** without recognition, the OCR engine / helper process exits cleanly, releasing 100% of model and inference buffers back to the OS.
 
 ---

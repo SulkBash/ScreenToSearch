@@ -1,9 +1,31 @@
+use std::collections::HashMap;
 use std::ptr;
 use std::time::Instant;
 
 use sts_core::models::{PointI, RawBgraImage, RectI};
-use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::core::{Interface, BOOL, PCWSTR};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{LPARAM, RECT, WIN32_ERROR};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
     EnumDisplaySettingsW, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
@@ -21,6 +43,8 @@ pub struct MonitorInfo {
     pub dpi_x: u32,
     pub dpi_y: u32,
     pub rotation_degrees: u32,
+    pub hdr_enabled: bool,
+    pub sdr_white_scale: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +61,98 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         let ptr = &mut monitors as *mut Vec<MonitorInfo>;
         let _ = EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr as isize));
     }
+    let hdr_map = query_hdr_info_by_device();
+    for m in &mut monitors {
+        if let Some(&(hdr_enabled, sdr_white_scale)) = hdr_map.get(&m.device_name) {
+            m.hdr_enabled = hdr_enabled;
+            m.sdr_white_scale = sdr_white_scale;
+        }
+    }
     monitors
+}
+
+fn query_hdr_info_by_device() -> HashMap<String, (bool, f32)> {
+    let mut map = HashMap::new();
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            != WIN32_ERROR(0)
+            || path_count == 0
+        {
+            return map;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != WIN32_ERROR(0)
+        {
+            return map;
+        }
+        paths.truncate(path_count as usize);
+
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                continue;
+            }
+            let len = src_name
+                .viewGdiDeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(src_name.viewGdiDeviceName.len());
+            let device_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
+
+            let mut adv = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let hdr_enabled = if DisplayConfigGetDeviceInfo(&mut adv.header) == 0 {
+                // Bit 1 of Anonymous.value is advancedColorEnabled.
+                (adv.Anonymous.value & 0x2) != 0
+            } else {
+                false
+            };
+
+            let mut sdr_white_scale = 1.0f32;
+            if hdr_enabled {
+                let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo(&mut sdr.header) == 0 && sdr.SDRWhiteLevel >= 1000 {
+                    sdr_white_scale = (sdr.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 12.5);
+                }
+            }
+
+            map.insert(device_name, (hdr_enabled, sdr_white_scale));
+        }
+    }
+    map
 }
 
 unsafe extern "system" fn monitor_enum_proc(
@@ -82,6 +197,8 @@ unsafe extern "system" fn monitor_enum_proc(
             dpi_x,
             dpi_y,
             rotation_degrees,
+            hdr_enabled: false,
+            sdr_white_scale: 1.0,
         });
     }
     BOOL(1)
@@ -167,9 +284,224 @@ pub fn capture_region(bounds: RectI) -> Result<RawBgraImage, String> {
     })
 }
 
+/// Captures an HDR-enabled Windows monitor using DXGI Desktop Duplication (`DuplicateOutput1`)
+/// with scRGB (`R16G16B16A16_FLOAT`) -> SDR sRGB tone-mapping so HDR displays are not washed out.
+fn capture_monitor_dxgi_hdr(monitor: &MonitorInfo) -> Result<RawBgraImage, String> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("DXGIFactory: {e}"))?;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+            let mut out_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                out_idx += 1;
+                let Ok(desc) = output.GetDesc() else { continue };
+                let len = desc
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.DeviceName.len());
+                let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
+                if !name.eq_ignore_ascii_case(&monitor.device_name) {
+                    continue;
+                }
+
+                let base_adapter: IDXGIAdapter = adapter.cast().map_err(|e| format!("cast adapter: {e}"))?;
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                let levels = [D3D_FEATURE_LEVEL_11_0];
+                D3D11CreateDevice(
+                    &base_adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+
+                let device = device.ok_or("D3D11 device missing")?;
+                let context = context.ok_or("D3D11 context missing")?;
+
+                let dupl: IDXGIOutputDuplication = if let Ok(out5) = output.cast::<IDXGIOutput5>() {
+                    let fmts: [DXGI_FORMAT; 2] = [
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ];
+                    out5.DuplicateOutput1(&device, 0, &fmts)
+                        .map_err(|e| format!("DuplicateOutput1: {e}"))?
+                } else {
+                    let out1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
+                    out1.DuplicateOutput(&device)
+                        .map_err(|e| format!("DuplicateOutput: {e}"))?
+                };
+
+                // Acquire a desktop frame (initial frame after creation can occasionally be empty).
+                for attempt in 0..4 {
+                    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource = None;
+                    let timeout_ms = if attempt == 0 { 120 } else { 60 };
+                    match dupl.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
+                        Ok(()) => {
+                            let res = (|| -> Result<RawBgraImage, String> {
+                                let desktop_res = resource.ok_or("Empty desktop resource")?;
+                                let tex: ID3D11Texture2D = desktop_res
+                                    .cast()
+                                    .map_err(|e| format!("cast Texture2D: {e}"))?;
+                                let mut td = D3D11_TEXTURE2D_DESC::default();
+                                tex.GetDesc(&mut td);
+                                if td.Width as i32 != monitor.bounds.width
+                                    || td.Height as i32 != monitor.bounds.height
+                                {
+                                    return Err("DXGI output size differs from monitor bounds".into());
+                                }
+                                let staging_desc = D3D11_TEXTURE2D_DESC {
+                                    Width: td.Width,
+                                    Height: td.Height,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: td.Format,
+                                    SampleDesc: td.SampleDesc,
+                                    Usage: D3D11_USAGE_STAGING,
+                                    BindFlags: 0,
+                                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                    MiscFlags: 0,
+                                };
+                                let mut staging: Option<ID3D11Texture2D> = None;
+                                device
+                                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                                    .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
+                                let staging = staging.ok_or("staging texture missing")?;
+                                context.CopyResource(&staging, &tex);
+
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                context
+                                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .map_err(|e| format!("Map staging: {e}"))?;
+                                let w = td.Width as usize;
+                                let h = td.Height as usize;
+                                let stride = w * 4;
+                                let mut out = vec![0u8; h * stride];
+
+                                let copy_res = if td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                    let inv_white = 1.0f32 / monitor.sdr_white_scale.max(1.0);
+                                    for y in 0..h {
+                                        let src_ptr = (mapped.pData as *const u8)
+                                            .add(y * mapped.RowPitch as usize)
+                                            as *const u16;
+                                        let src = std::slice::from_raw_parts(src_ptr, w * 4);
+                                        let dst = &mut out[y * stride..(y + 1) * stride];
+                                        for x in 0..w {
+                                            let si = x * 4;
+                                            let di = x * 4;
+                                            let r = f16_to_f32(src[si]) * inv_white;
+                                            let g = f16_to_f32(src[si + 1]) * inv_white;
+                                            let b = f16_to_f32(src[si + 2]) * inv_white;
+                                            dst[di] = linear_to_srgb_u8(b);
+                                            dst[di + 1] = linear_to_srgb_u8(g);
+                                            dst[di + 2] = linear_to_srgb_u8(r);
+                                            dst[di + 3] = 255;
+                                        }
+                                    }
+                                    Ok(())
+                                } else if td.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                                    for y in 0..h {
+                                        let src = std::slice::from_raw_parts(
+                                            (mapped.pData as *const u8)
+                                                .add(y * mapped.RowPitch as usize),
+                                            stride,
+                                        );
+                                        let dst = &mut out[y * stride..(y + 1) * stride];
+                                        dst.copy_from_slice(src);
+                                        for px in dst.chunks_exact_mut(4) {
+                                            px[3] = 255;
+                                        }
+                                    }
+                                    Ok(())
+                                } else {
+                                    Err(format!("Unsupported DXGI format {:?}", td.Format))
+                                };
+
+                                context.Unmap(&staging, 0);
+                                copy_res?;
+                                Ok(RawBgraImage {
+                                    data: out,
+                                    width: td.Width,
+                                    height: td.Height,
+                                    stride,
+                                })
+                            })();
+                            let _ = dupl.ReleaseFrame();
+                            if res.is_ok() {
+                                return res;
+                            }
+                            if attempt == 3 {
+                                return res;
+                            }
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+                        Err(e) => return Err(format!("AcquireNextFrame: {e}")),
+                    }
+                }
+                return Err("DXGI AcquireNextFrame timed out".into());
+            }
+        }
+    }
+    Err("Matching DXGI output not found".into())
+}
+
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x3FF) as u32;
+    let f_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal half-float
+            let mut m = frac;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    // Preserve exact SDR UI colors in [0, 1] after SDR white-level normalization.
+    let c = v.min(1.0);
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
 pub fn capture_monitor(monitor: &MonitorInfo) -> Result<MonitorFrame, String> {
     let start = Instant::now();
-    let image = capture_region(monitor.bounds)?;
+    let image = if monitor.hdr_enabled {
+        capture_monitor_dxgi_hdr(monitor).or_else(|_| capture_region(monitor.bounds))?
+    } else {
+        capture_region(monitor.bounds)?
+    };
     Ok(MonitorFrame {
         monitor: monitor.clone(),
         image,
