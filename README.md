@@ -2,9 +2,6 @@
 
 # Screen to Search
 
-[![Release](https://img.shields.io/github/v/release/SulkBash/ScreenToSearch?style=flat-square&color=4370C4&label=release)](https://github.com/SulkBash/ScreenToSearch/releases/latest)
-[![Windows Build](https://img.shields.io/github/actions/workflow/status/SulkBash/ScreenToSearch/windows-build.yml?branch=main&style=flat-square&label=Windows)](https://github.com/SulkBash/ScreenToSearch/actions/workflows/windows-build.yml)
-
 Hold a shortcut key to freeze your screen, then select text from anything visible, copy a cropped cutout, or read a QR code. Runs on Windows, macOS, and Linux with local OCR.
 
 [![Watch Screen to Search copy text, capture a freehand cutout, and read a QR code on Windows.](docs/media/walkthrough-cover.webp)](https://cdn.jsdelivr.net/gh/SulkBash/ScreenToSearch@0d79afcdf122c68315cae1a164c5590beebc28e8/docs/media/screen-to-search-demo.mp4)
