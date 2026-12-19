@@ -185,6 +185,7 @@ impl HostState {
         match capture_all_monitors(cursor) {
             Ok(frames) if !frames.is_empty() => {
                 self.overlays = overlay::open_overlays(frames, &self.settings, self.hwnd);
+                hooks::set_overlay_open(!self.overlays.is_empty());
             }
             _ => {
                 if self.restore_settings_after_surface && !self.settings_hwnd.is_invalid() {
@@ -197,6 +198,7 @@ impl HostState {
     }
 
     fn close_surfaces(&mut self) {
+        hooks::set_overlay_open(false);
         if !self.overlays.is_empty() {
             overlay::close_overlays(&mut self.overlays);
         }

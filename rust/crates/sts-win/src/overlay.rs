@@ -25,17 +25,21 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_DASH, PS_SOLID, SRCCOPY, TRANSPARENT, WINDING,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SendInput, SetActiveWindow, SetCapture,
+    SetFocus, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, IDC_CROSS, IDC_HAND,
-    SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_CROSS,
+    IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1095,7 +1099,7 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         let title_w = to_wide("Screen to Search surface");
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
                 WS_POPUP,
@@ -1103,7 +1107,7 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
                 bounds.y,
                 bounds.width,
                 bounds.height,
-                None,
+                Some(host_hwnd),
                 None,
                 GetModuleHandleW(None).ok().map(Into::into),
                 Some(ptr as *const _),
@@ -1111,7 +1115,8 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         };
         if let Ok(h) = hwnd {
             if !h.is_invalid() {
-                unsafe { let _ = ShowWindow(h, SW_SHOW); }
+                let show_cmd = if hwnds.is_empty() { SW_SHOW } else { SW_SHOWNOACTIVATE };
+                unsafe { let _ = ShowWindow(h, show_cmd); }
                 let focus = unsafe {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
@@ -1174,13 +1179,84 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         });
     }
 
-    if let Some(&first) = hwnds.first() {
-        unsafe {
-            let _ = SetForegroundWindow(first);
-            let _ = SetFocus(Some(first));
-        }
-    }
+    activate_overlays(&hwnds);
     hwnds
+}
+
+fn activate_overlays(hwnds: &[HWND]) {
+    let Some(&first) = hwnds.first() else { return };
+    unsafe {
+        // Acquire foreground activation reliably even when triggered from a background
+        // hold shortcut so the Taskbar yields to the fullscreen overlay and shell popups
+        // (such as the Start Menu) dismiss instead of staying above it.
+        let _ = SetForegroundWindow(first);
+        if GetForegroundWindow() != first {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(first);
+            let _ = SetForegroundWindow(first);
+            let _ = SetActiveWindow(first);
+            let _ = SetFocus(Some(first));
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        if GetForegroundWindow() != first {
+            let alt_held = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            if !alt_held {
+                let alt_down = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let alt_up = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let _ = SendInput(&[alt_down], std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let _ = BringWindowToTop(first);
+                let _ = SetForegroundWindow(first);
+                let _ = SetActiveWindow(first);
+                let _ = SetFocus(Some(first));
+                let _ = SendInput(&[alt_up], std::mem::size_of::<INPUT>() as i32);
+            } else {
+                let _ = BringWindowToTop(first);
+                let _ = SetForegroundWindow(first);
+                let _ = SetActiveWindow(first);
+                let _ = SetFocus(Some(first));
+            }
+        }
+
+        for (i, &h) in hwnds.iter().enumerate() {
+            let flags = if i == 0 {
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+            } else {
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        }
+        let _ = SetFocus(Some(first));
+    }
 }
 
 pub fn close_overlays(hwnds: &mut Vec<HWND>) {
@@ -1274,7 +1350,12 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             if st.point_in_ui_panel(pt) {
                 return LRESULT(0);
             }
-            unsafe { let _ = SetFocus(Some(hwnd)); }
+            unsafe {
+                if GetForegroundWindow() != hwnd {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let _ = SetFocus(Some(hwnd));
+            }
             st.keyboard_anchor = None;
             if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
                 st.drag_word_start = st.find_word_at(pt, false);
@@ -1478,6 +1559,16 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 st.close_all();
             }
             LRESULT(0)
+        }
+        WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            if msg == WM_SYSKEYDOWN && wparam.0 as u32 == 0x1B {
+                st.close_all();
+                return LRESULT(0);
+            }
+            if wparam.0 as u16 == VK_MENU.0 {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;

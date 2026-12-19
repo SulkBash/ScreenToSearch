@@ -33,6 +33,8 @@ struct HookState {
     pressed_via_hook: bool,
     suppress_next_hook_up: bool,
     raw_registered: bool,
+    overlay_open: bool,
+    suppress_next_esc_up: bool,
 }
 
 thread_local! {
@@ -45,6 +47,8 @@ thread_local! {
         pressed_via_hook: false,
         suppress_next_hook_up: false,
         raw_registered: false,
+        overlay_open: false,
+        suppress_next_esc_up: false,
     });
 }
 
@@ -70,7 +74,17 @@ pub fn set_shortcut(shortcut: ShortcutBinding) {
         let mut st = cell.borrow_mut();
         reset_locked(&mut st);
         st.shortcut = shortcut;
-        set_raw_input_locked(&mut st, shortcut.is_enabled());
+        let want_raw = st.shortcut.is_enabled() || st.overlay_open;
+        set_raw_input_locked(&mut st, want_raw);
+    });
+}
+
+pub fn set_overlay_open(open: bool) {
+    HOOK_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.overlay_open = open;
+        let want_raw = st.shortcut.is_enabled() || st.overlay_open;
+        set_raw_input_locked(&mut st, want_raw);
     });
 }
 
@@ -133,6 +147,9 @@ pub fn handle_raw_input(lparam: LPARAM) {
 fn on_raw_key(vkey: u32, pressed: bool) {
     let (post_msg, host, replay_shortcut) = HOOK_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        if st.overlay_open && vkey == 0x1B && pressed {
+            return (crate::overlay::WM_APP_OVERLAY_CLOSED, st.host_hwnd, None);
+        }
         if !st.shortcut.is_enabled() || vkey != st.shortcut.key {
             return (0u32, HWND::default(), None);
         }
@@ -177,10 +194,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let msg = wparam.0 as u32;
         let (swallow, post_msg, host, replay_sc) = HOOK_STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            if !st.shortcut.is_enabled()
-                || kb.vkCode != st.shortcut.key
-                || (kb.flags.0 & LLKHF_INJECTED) != 0
-            {
+            if (kb.flags.0 & LLKHF_INJECTED) != 0 {
+                return (false, 0u32, HWND::default(), None);
+            }
+            if kb.vkCode == 0x1B {
+                if st.overlay_open && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                    st.suppress_next_esc_up = true;
+                    return (true, crate::overlay::WM_APP_OVERLAY_CLOSED, st.host_hwnd, None);
+                }
+                if st.suppress_next_esc_up && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+                    st.suppress_next_esc_up = false;
+                    return (true, 0, HWND::default(), None);
+                }
+            }
+            if !st.shortcut.is_enabled() || kb.vkCode != st.shortcut.key {
                 return (false, 0u32, HWND::default(), None);
             }
 
