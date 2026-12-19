@@ -7,10 +7,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'packaging/**'
+      - 'tools/generate_package_manifests.py'
   workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   windows:
@@ -21,6 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+      - name: Run Rust unit tests
+        working-directory: rust
+        run: cargo test --workspace
       - name: Build Windows app (Rust)
         working-directory: rust
         run: cargo build --release --workspace
@@ -62,13 +69,43 @@ jobs:
           }
           $report = Get-Content ocr-lifecycle-report.json -Raw | ConvertFrom-Json
           if ($report.passed -ne $true) { throw "OCR lifecycle self-test failed: $($report.error)" }
-      - name: Package Windows release
+      - name: Package portable Windows archive
         shell: pwsh
-        run: Compress-Archive -Path publish/* -DestinationPath ScreenToSearch-win-x64.zip
+        run: Compress-Archive -Path publish/* -DestinationPath ScreenToSearch-win-x64.zip -Force
+      - name: Build Windows per-user Inno Setup installer (free)
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { '1.0.0' }
+          New-Item -ItemType Directory -Path dist-win -Force | Out-Null
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$ver" "/DSourceDir=$((Resolve-Path publish).Path)" "/DOutputDir=$((Resolve-Path dist-win).Path)" packaging\windows\ScreenToSearch.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with $LASTEXITCODE" }
+          Move-Item dist-win\ScreenToSearch-Setup-win-x64.exe ScreenToSearch-Setup-win-x64.exe -Force
+      - name: Optional free SignPath.io OSS code signing
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG || 'screen-to-search' }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ScreenToSearch-Setup-win-x64.exe
+          wait-for-completion: true
+          output-artifact-directory: signed-win
+      - name: Apply signed Windows installer if SignPath ran
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          if (Test-Path signed-win/ScreenToSearch-Setup-win-x64.exe) {
+            Move-Item signed-win/ScreenToSearch-Setup-win-x64.exe ScreenToSearch-Setup-win-x64.exe -Force
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenToSearch-win-x64
-          path: ScreenToSearch-win-x64.zip
+          path: |
+            ScreenToSearch-win-x64.zip
+            ScreenToSearch-Setup-win-x64.exe
 
   linux:
     runs-on: ubuntu-22.04
@@ -91,10 +128,12 @@ jobs:
           python -m pip install "rapidocr>=3.10.0" onnxruntime "zxing-cpp>=3.0.0"
           python -m unittest discover -s linux/tests -v
           python linux/tests/ocr_smoke.py
-      - name: Stage and package Linux release with native Rust OcrHelper
+      - name: Stage and package Linux release (.zip + .deb)
         env:
           ORT_VERSION: '1.23.2'
         run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "$GITHUB_REF_NAME" ]; then VER="1.0.0"; fi
           mkdir -p linux-package/linux/models linux-package/linux/OcrHelper
           cp -r linux/* linux-package/linux/
           rm -rf linux-package/linux/__pycache__ linux-package/linux/tests/__pycache__
@@ -110,10 +149,48 @@ jobs:
             python -c 'import json, subprocess; out = subprocess.check_output(["./linux-package/linux/OcrHelper/OcrHelper", "docs/media/wikipedia-reference.png"], text=True); words = json.loads(out); assert len(words) > 20, len(words); print(f"Linux native Rust OcrHelper recognized {len(words)} words")'
           cp README.md LICENSE APACHE-2.0-LICENSE.txt THIRD_PARTY_LICENSES.txt linux-package/
           (cd linux-package && zip -qr ../ScreenToSearch-linux.zip .)
+
+          # Build Debian/Ubuntu .deb package (free via dpkg-deb)
+          mkdir -p deb-root/DEBIAN deb-root/opt/screen-to-search deb-root/usr/bin \
+            deb-root/usr/share/applications deb-root/usr/share/icons/hicolor/scalable/apps
+          cp -r linux-package/linux/* deb-root/opt/screen-to-search/
+          chmod 755 deb-root/opt/screen-to-search/OcrHelper/OcrHelper
+          cat <<'EOF' > deb-root/usr/bin/screen-to-search
+          #!/bin/sh
+          exec python3 /opt/screen-to-search/screen_to_search.py "$@"
+          EOF
+          chmod 755 deb-root/usr/bin/screen-to-search
+          cp linux-package/linux/icon.svg deb-root/usr/share/icons/hicolor/scalable/apps/org.screentosearch.ScreenToSearch.svg
+          cat <<'EOF' > deb-root/usr/share/applications/org.screentosearch.ScreenToSearch.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Screen to Search
+          Comment=Freeze your screen to select text, copy cutouts, pick colors, or scan barcodes
+          Exec=/usr/bin/screen-to-search
+          Icon=org.screentosearch.ScreenToSearch
+          Terminal=false
+          Categories=Utility;Graphics;
+          EOF
+          cat <<EOF > deb-root/DEBIAN/control
+          Package: screen-to-search
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: SulkBash <https://github.com/SulkBash/ScreenToSearch>
+          Depends: python3, python3-gi, python3-cairo, python3-gi-cairo, gir1.2-gtk-3.0
+          Recommends: gir1.2-ayatanaappindicator3-0.1, wl-clipboard | xclip
+          Description: Local screen OCR, cutout, color picker, and barcode/QR overlay
+           Hold a shortcut key to freeze your screen, select text with local PP-OCRv6,
+           copy cutouts, pick colors, or scan 1D/2D barcodes and QR codes.
+          EOF
+          dpkg-deb --build deb-root ScreenToSearch-linux-amd64.deb
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenToSearch-linux
-          path: ScreenToSearch-linux.zip
+          path: |
+            ScreenToSearch-linux.zip
+            ScreenToSearch-linux-amd64.deb
 
   macos:
     strategy:
@@ -146,7 +223,7 @@ jobs:
 
   package-check:
     needs: [windows, linux, macos]
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -154,25 +231,42 @@ jobs:
           pattern: ScreenToSearch-*
           path: dist
           merge-multiple: true
-      - name: Check packages and calculate checksums
+      - name: Check packages, calculate SHA256SUMS, and generate package manager manifests
         run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "$GITHUB_REF_NAME" ]; then VER="1.0.0"; fi
           cd dist
-          for name in ScreenToSearch-win-x64.zip ScreenToSearch-linux.zip ScreenToSearch-macos-arm64.zip ScreenToSearch-macos-x64.zip; do
+          for name in ScreenToSearch-win-x64.zip ScreenToSearch-Setup-win-x64.exe ScreenToSearch-linux.zip ScreenToSearch-linux-amd64.deb ScreenToSearch-macos-arm64.zip ScreenToSearch-macos-x64.zip; do
             test -s "$name"
           done
-          sha256sum ScreenToSearch-*.zip > SHA256SUMS.txt
+          sha256sum ScreenToSearch-* > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+          cd ..
+          python3 tools/generate_package_manifests.py --version "$VER" --sums dist/SHA256SUMS.txt --out-dir dist/manifests
+          (cd dist/manifests && zip -qr ../package-manifests.zip .)
+      - name: Generate free GitHub SLSA Artifact Attestations
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/ScreenToSearch-win-x64.zip
+            dist/ScreenToSearch-Setup-win-x64.exe
+            dist/ScreenToSearch-linux.zip
+            dist/ScreenToSearch-linux-amd64.deb
+            dist/ScreenToSearch-macos-arm64.zip
+            dist/ScreenToSearch-macos-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle
           path: |
-            dist/ScreenToSearch-*.zip
+            dist/ScreenToSearch-*
             dist/SHA256SUMS.txt
+            dist/package-manifests.zip
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package-check
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -185,12 +279,12 @@ jobs:
         run: |
           notes="release-notes/$GITHUB_REF_NAME.md"
           if gh release view "$GITHUB_REF_NAME" --json tagName >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/ScreenToSearch-*.zip dist/SHA256SUMS.txt --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/ScreenToSearch-* dist/SHA256SUMS.txt dist/package-manifests.zip --clobber
             if [ -f "$notes" ]; then
               gh release edit "$GITHUB_REF_NAME" --title "Screen to Search $GITHUB_REF_NAME" --notes-file "$notes"
             fi
           elif [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" dist/ScreenToSearch-*.zip dist/SHA256SUMS.txt --title "Screen to Search $GITHUB_REF_NAME" --notes-file "$notes" --verify-tag
+            gh release create "$GITHUB_REF_NAME" dist/ScreenToSearch-* dist/SHA256SUMS.txt dist/package-manifests.zip --title "Screen to Search $GITHUB_REF_NAME" --notes-file "$notes" --verify-tag
           else
-            gh release create "$GITHUB_REF_NAME" dist/ScreenToSearch-*.zip dist/SHA256SUMS.txt --title "Screen to Search $GITHUB_REF_NAME" --generate-notes --verify-tag
+            gh release create "$GITHUB_REF_NAME" dist/ScreenToSearch-* dist/SHA256SUMS.txt dist/package-manifests.zip --title "Screen to Search $GITHUB_REF_NAME" --generate-notes --verify-tag
           fi

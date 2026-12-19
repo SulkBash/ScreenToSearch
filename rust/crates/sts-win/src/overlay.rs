@@ -2,27 +2,35 @@ use std::collections::HashSet;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
+use sts_core::entities::{
+    detect_entities, parse_code_payload, DetectedColor, DetectedEntities, ParsedCodePayload,
+};
 use sts_core::layout::{build_text_groups, group_at, TextGroup};
-use sts_core::models::{OcrDocument, OcrLine, OcrWord, PixelBounds, PointI, QrCodeTarget, RawBgraImage, RectI};
+use sts_core::models::{
+    OcrDocument, OcrLine, OcrWord, PixelBounds, PointI, QrCodeTarget, RawBgraImage, RectI,
+};
+use sts_core::ocr::preprocess::resize_bgra;
 use sts_core::ocr::OcrOptions;
 use sts_core::selection::{
     character_count, character_indices, flatten, move_character, position_at, selected_bounds,
     slice_range, tap_range, text_between, text_for_indices, text_for_range, word_bounds,
     words_inside, OcrDocumentBuilder, OcrHit, OcrHitIndex, OcrTextPosition, OcrTextRange,
 };
-use sts_core::settings::{get_web_link, search_url, translate_url, AppSettings};
+use sts_core::settings::{search_url, translate_url, AppSettings};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreatePolygonRgn, CreateSolidBrush, DeleteDC, DeleteObject,
     DrawTextW, EndPaint, ExcludeClipRect, FillRect, GetDC, InvalidateRect, LineTo, MoveToEx,
-    Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_DASH, PS_SOLID, SRCCOPY, TRANSPARENT, WINDING,
+    Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectClipRgn,
+    SelectObject, SetBkMode, SetTextColor, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_NORMAL,
+    FW_SEMIBOLD, HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_DASH, PS_SOLID, SRCCOPY,
+    TRANSPARENT, WINDING,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -36,20 +44,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_CROSS,
-    IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
-    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const COPIED_CLOSE_TIMER_ID: usize = 2;
-
 use crate::capture::MonitorFrame;
+use crate::d2d::{rgba, D2dOverlayRenderer};
+use crate::history;
 use crate::win_util::{copy_bgra_to_clipboard, copy_text_to_clipboard, open_url, to_wide};
 use crate::worker;
 
 const OVERLAY_CLASS: &str = "ScreenToSearchRustOverlay";
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const ANIM_TIMER_ID: usize = 1;
+const COPIED_CLOSE_TIMER_ID: usize = 2;
 
 const WM_APP_QR_READY: u32 = 0x8000 + 101;
 const WM_APP_OCR_PARTIAL: u32 = 0x8000 + 102;
@@ -58,6 +70,14 @@ const WM_APP_CROP_OCR: u32 = 0x8000 + 104;
 const WM_APP_POINT_OCR: u32 = 0x8000 + 105;
 
 pub const WM_APP_OVERLAY_CLOSED: u32 = 0x8000 + 30;
+pub const WM_APP_PIN_CAPTURE: u32 = 0x8000 + 31;
+pub const WM_APP_SAVE_CAPTURE: u32 = 0x8000 + 32;
+
+pub struct PinCaptureRequest {
+    pub image: RawBgraImage,
+    pub screen_x: i32,
+    pub screen_y: i32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
@@ -65,26 +85,51 @@ pub enum SelectionMode {
     Text,
     Rectangle,
     Lasso,
+    Eyedropper,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+    Move,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonAction {
     ModeSmart,
     ModeText,
+    ModeRect,
+    ModeLasso,
+    ModeEyedropper,
     Close,
     SearchText,
     Translate,
     CopyText,
     CopyImage,
+    PinImage,
+    SaveImage,
+    OpenEntityUrl,
+    SendEntityEmail,
+    CopyEntityColor,
     OpenQrLink,
+    CopyWifiPassword,
+    CopyWifiSsid,
     CopyQrContents,
 }
 
 #[derive(Debug, Clone)]
 struct UiButton {
     rect: RectI,
-    label: &'static str,
+    label: String,
     action: ButtonAction,
+    swatch_rgb: Option<(u8, u8, u8)>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +144,7 @@ struct SelectionState {
     auto_classify: bool,
     text: String,
     text_ready: bool,
+    entities: DetectedEntities,
 }
 
 struct CropOcrMsg {
@@ -116,11 +162,16 @@ struct PointOcrMsg {
 struct SurfaceState {
     hwnd: HWND,
     host_hwnd: HWND,
+    monitor_origin: PointI,
     dpi: u32,
     settings: AppSettings,
     frame: Arc<RawBgraImage>,
     frame_dib: HBITMAP,
     shaded_dib: HBITMAP,
+    d2d: Option<D2dOverlayRenderer>,
+    d2d_attempted: bool,
+    opened_at: Instant,
+    scrim_alpha: f32,
     cancel: Arc<AtomicBool>,
     width: i32,
     height: i32,
@@ -138,9 +189,14 @@ struct SurfaceState {
     selection_version: u64,
     ocr_scanning: bool,
     copied_feedback: Option<ButtonAction>,
+    toast_text: Option<String>,
     mouse_tracking: bool,
+    loupe_pinned: bool,
+    cursor_pos: Option<PointI>,
 
     dragging: bool,
+    active_handle: Option<ResizeHandle>,
+    resize_origin: RectI,
     start: Option<PointI>,
     drawing: Vec<PointI>,
     drag_word_start: Option<usize>,
@@ -151,6 +207,7 @@ struct SurfaceState {
     hover_line: Option<usize>,
     hover_qr: Option<usize>,
     hover_btn: Option<ButtonAction>,
+    hover_handle: Option<ResizeHandle>,
 
     focused_word: Option<usize>,
     focused_char: usize,
@@ -168,8 +225,14 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
-    fn new(frame: MonitorFrame, settings: AppSettings, host_hwnd: HWND, cancel: Arc<AtomicBool>) -> Self {
+    fn new(
+        frame: MonitorFrame,
+        settings: AppSettings,
+        host_hwnd: HWND,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         let dpi = frame.monitor.dpi_x.max(96);
+        let monitor_origin = PointI::new(frame.monitor.bounds.x, frame.monitor.bounds.y);
         let w = frame.image.width as i32;
         let h = frame.image.height as i32;
         let (frame_dib, shaded_dib) = create_frame_dibs(&frame.image);
@@ -179,11 +242,16 @@ impl SurfaceState {
         let mut st = Self {
             hwnd: HWND::default(),
             host_hwnd,
+            monitor_origin,
             dpi,
             settings,
             frame: Arc::new(frame.image),
             frame_dib,
             shaded_dib,
+            d2d: None,
+            d2d_attempted: false,
+            opened_at: Instant::now(),
+            scrim_alpha: 0.0,
             cancel,
             width: w,
             height: h,
@@ -199,8 +267,13 @@ impl SurfaceState {
             selection_version: 0,
             ocr_scanning: true,
             copied_feedback: None,
+            toast_text: None,
             mouse_tracking: false,
+            loupe_pinned: false,
+            cursor_pos: None,
             dragging: false,
+            active_handle: None,
+            resize_origin: RectI::default(),
             start: None,
             drawing: Vec::new(),
             drag_word_start: None,
@@ -210,6 +283,7 @@ impl SurfaceState {
             hover_line: None,
             hover_qr: None,
             hover_btn: None,
+            hover_handle: None,
             focused_word: None,
             focused_char: 0,
             keyboard_anchor: None,
@@ -231,16 +305,114 @@ impl SurfaceState {
         scale_px(px, self.dpi)
     }
 
+    fn ensure_d2d(&mut self) {
+        if self.d2d_attempted || self.hwnd.is_invalid() || (self.hwnd.0 as usize) <= 16 {
+            return;
+        }
+        self.d2d_attempted = true;
+        if let Ok(renderer) = D2dOverlayRenderer::new(self.hwnd, &self.frame, self.dpi) {
+            self.d2d = Some(renderer);
+        }
+    }
+
+    fn has_resizable_rect(&self) -> bool {
+        self.selection.as_ref().is_some_and(|sel| {
+            sel.qr_code.is_none()
+                && sel.polygon.is_none()
+                && sel.selected_words.is_none()
+                && sel.char_range.is_none()
+                && !sel.bounds.is_empty()
+        })
+    }
+
+    fn hit_test_resize_handle(&self, pt: PointI) -> Option<ResizeHandle> {
+        if !self.has_resizable_rect() {
+            return None;
+        }
+        let r = self.selection.as_ref()?.bounds;
+        let tol = self.s(10).max(8);
+        let mx = r.left() + r.width / 2;
+        let my = r.top() + r.height / 2;
+        let points = [
+            (ResizeHandle::Nw, PointI::new(r.left(), r.top())),
+            (ResizeHandle::Ne, PointI::new(r.right(), r.top())),
+            (ResizeHandle::Se, PointI::new(r.right(), r.bottom())),
+            (ResizeHandle::Sw, PointI::new(r.left(), r.bottom())),
+            (ResizeHandle::N, PointI::new(mx, r.top())),
+            (ResizeHandle::E, PointI::new(r.right(), my)),
+            (ResizeHandle::S, PointI::new(mx, r.bottom())),
+            (ResizeHandle::W, PointI::new(r.left(), my)),
+        ];
+        for (h, hp) in points {
+            if (pt.x - hp.x).abs() <= tol && (pt.y - hp.y).abs() <= tol {
+                return Some(h);
+            }
+        }
+        if r.inflate(-tol / 2, -tol / 2).contains_pt(pt.x, pt.y) {
+            return Some(ResizeHandle::Move);
+        }
+        None
+    }
+
+    fn show_loupe_now(&self) -> bool {
+        if self.cursor_pos.is_none() {
+            return false;
+        }
+        if self.mode == SelectionMode::Eyedropper {
+            return true;
+        }
+        if self.loupe_pinned {
+            return true;
+        }
+        let alt_held = unsafe { (GetKeyState(0x12) as u16 & 0x8000) != 0 };
+        if alt_held {
+            return true;
+        }
+        self.active_handle.is_some()
+            || (self.dragging
+                && matches!(self.mode, SelectionMode::Rectangle | SelectionMode::Lasso))
+    }
+
     fn is_action_enabled(&self, action: ButtonAction) -> bool {
         match action {
             ButtonAction::SearchText | ButtonAction::Translate | ButtonAction::CopyText => self
                 .selection
                 .as_ref()
                 .is_some_and(|sel| sel.text_ready && !sel.text.trim().is_empty()),
-            ButtonAction::OpenQrLink => self
+            ButtonAction::OpenEntityUrl => self
                 .selection
                 .as_ref()
-                .is_some_and(|sel| get_web_link(&sel.text).is_some()),
+                .is_some_and(|sel| sel.entities.url.is_some()),
+            ButtonAction::SendEntityEmail => self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| sel.entities.email.is_some()),
+            ButtonAction::CopyEntityColor => self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| sel.entities.color.is_some()),
+            ButtonAction::OpenQrLink => self.selection.as_ref().is_some_and(|sel| {
+                sel.qr_code
+                    .as_ref()
+                    .and_then(|q| parse_code_payload(&q.text, q.format).open_url())
+                    .is_some()
+            }),
+            ButtonAction::CopyWifiPassword => self.selection.as_ref().is_some_and(|sel| {
+                sel.qr_code.as_ref().is_some_and(|q| {
+                    matches!(
+                        parse_code_payload(&q.text, q.format),
+                        ParsedCodePayload::Wifi { password, .. } if !password.is_empty()
+                    )
+                })
+            }),
+            ButtonAction::CopyWifiSsid => self.selection.as_ref().is_some_and(|sel| {
+                sel.qr_code.as_ref().is_some_and(|q| {
+                    matches!(
+                        parse_code_payload(&q.text, q.format),
+                        ParsedCodePayload::Wifi { .. }
+                    )
+                })
+            }),
             _ => true,
         }
     }
@@ -270,13 +442,22 @@ impl SurfaceState {
     fn layout_toolbar(&mut self) {
         let margin = self.s(14);
         let pad = self.s(6);
-        let gap = self.s(6);
-        let bw = self.s(92);
+        let gap = self.s(5);
         let bh = self.s(34);
-        let status_w = if self.ocr_scanning { self.s(92) } else { 0 };
-        let desired_w = pad * 2 + bw * 3 + gap * 2 + status_w;
-        let tb_w = desired_w.min((self.width - margin * 2).max(self.s(200)));
+        let specs: &[(&str, ButtonAction, i32)] = &[
+            ("Smart (A)", ButtonAction::ModeSmart, self.s(86)),
+            ("Text (T)", ButtonAction::ModeText, self.s(76)),
+            ("Rect (R)", ButtonAction::ModeRect, self.s(76)),
+            ("Lasso (L)", ButtonAction::ModeLasso, self.s(82)),
+            ("Color (E)", ButtonAction::ModeEyedropper, self.s(82)),
+            ("Close", ButtonAction::Close, self.s(64)),
+        ];
+        let btns_total: i32 = specs.iter().map(|s| s.2).sum::<i32>() + gap * (specs.len() as i32 - 1);
+        let status_w = if self.ocr_scanning { self.s(84) } else { 0 };
+        let desired_w = pad * 2 + btns_total + status_w;
+        let tb_w = desired_w.min((self.width - margin * 2).max(self.s(260)));
         let tb_h = self.s(46);
+
         let top_left = PointI::new(margin, margin);
         let mut loc = top_left;
         if self.mode == SelectionMode::Smart && !self.qr_targets.is_empty() {
@@ -298,12 +479,27 @@ impl SurfaceState {
         }
         self.toolbar_rect = RectI::new(loc.x, loc.y, tb_w, tb_h);
         let y = loc.y + pad;
-        let x0 = loc.x + pad;
-        self.toolbar_buttons = vec![
-            UiButton { rect: RectI::new(x0, y, bw, bh), label: "Smart (A)", action: ButtonAction::ModeSmart },
-            UiButton { rect: RectI::new(x0 + bw + gap, y, bw, bh), label: "Text (T)", action: ButtonAction::ModeText },
-            UiButton { rect: RectI::new(x0 + (bw + gap) * 2, y, bw, bh), label: "Close", action: ButtonAction::Close },
-        ];
+        let mut x = loc.x + pad;
+        let avail = (tb_w - pad * 2 - status_w - gap * (specs.len() as i32 - 1)).max(specs.len() as i32 * 40);
+        let shrink = if btns_total > avail {
+            avail as f64 / btns_total.max(1) as f64
+        } else {
+            1.0
+        };
+        self.toolbar_buttons = specs
+            .iter()
+            .map(|&(label, action, w)| {
+                let eff_w = ((w as f64 * shrink).floor() as i32).max(self.s(44));
+                let btn = UiButton {
+                    rect: RectI::new(x, y, eff_w, bh),
+                    label: label.to_string(),
+                    action,
+                    swatch_rgb: None,
+                };
+                x += eff_w + gap;
+                btn
+            })
+            .collect();
     }
 
     fn layout_selection_panels(&mut self) {
@@ -312,67 +508,141 @@ impl SurfaceState {
         self.qr_panel_rect = RectI::default();
         self.qr_buttons.clear();
 
-        let Some(sel) = &self.selection else { return };
+        let Some(sel) = self.selection.clone() else { return };
         let edge = self.s(10);
         let gap_y = self.s(12);
         let min_top = self.s(68);
+
         if let Some(qr) = &sel.qr_code {
-            let pw = self.s(420).min((self.width - edge * 2).max(self.s(260)));
-            let ph = self.s(104);
-            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(edge, (self.width - pw - edge).max(edge));
+            let parsed = parse_code_payload(&qr.text, qr.format);
+            let mut items: Vec<(String, ButtonAction, i32)> = Vec::new();
+            match &parsed {
+                ParsedCodePayload::WebUrl { .. } => {
+                    items.push(("Open link".into(), ButtonAction::OpenQrLink, self.s(106)));
+                }
+                ParsedCodePayload::Email { .. } => {
+                    items.push(("Send email".into(), ButtonAction::OpenQrLink, self.s(110)));
+                }
+                ParsedCodePayload::Geo { .. } => {
+                    items.push(("Open map".into(), ButtonAction::OpenQrLink, self.s(106)));
+                }
+                ParsedCodePayload::Wifi { password, .. } => {
+                    if !password.is_empty() {
+                        items.push(("Copy password".into(), ButtonAction::CopyWifiPassword, self.s(132)));
+                    }
+                    items.push(("Copy SSID".into(), ButtonAction::CopyWifiSsid, self.s(104)));
+                }
+                ParsedCodePayload::VCard { email: Some(_), .. } => {
+                    items.push(("Send email".into(), ButtonAction::OpenQrLink, self.s(110)));
+                }
+                _ => {}
+            }
+            items.push(("Copy contents".into(), ButtonAction::CopyQrContents, self.s(126)));
+
+            let pad_x = self.s(10);
+            let btn_gap = self.s(8);
+            let btns_w: i32 = items.iter().map(|x| x.2).sum::<i32>()
+                + btn_gap * (items.len().saturating_sub(1) as i32);
+            let pw = (pad_x * 2 + btns_w)
+                .max(self.s(420))
+                .min((self.width - edge * 2).max(self.s(260)));
+            let ph = self.s(124);
+            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2)
+                .clamp(edge, (self.width - pw - edge).max(edge));
             let below = sel.bounds.bottom() + gap_y;
             let y = if below + ph <= self.height - edge {
                 below
             } else {
-                (sel.bounds.top() - ph - gap_y).max(min_top).min((self.height - ph - edge).max(edge))
+                (sel.bounds.top() - ph - gap_y)
+                    .max(min_top)
+                    .min((self.height - ph - edge).max(edge))
             };
             self.qr_panel_rect = RectI::new(x, y, pw, ph);
-            let mut bx = x + self.s(10);
+            let mut bx = x + pad_x;
             let by = y + ph - self.s(42);
             let bh = self.s(34);
-            if get_web_link(&qr.text).is_some() {
-                let open_w = self.s(120);
+            for (label, action, w) in items {
                 self.qr_buttons.push(UiButton {
-                    rect: RectI::new(bx, by, open_w, bh),
-                    label: "Open link",
-                    action: ButtonAction::OpenQrLink,
+                    rect: RectI::new(bx, by, w, bh),
+                    label,
+                    action,
+                    swatch_rgb: None,
                 });
-                bx += open_w + self.s(8);
+                bx += w + btn_gap;
             }
-            self.qr_buttons.push(UiButton {
-                rect: RectI::new(bx, by, self.s(128), bh),
-                label: "Copy contents",
-                action: ButtonAction::CopyQrContents,
-            });
         } else {
             let pad_x = self.s(8);
             let btn_gap = self.s(6);
-            let bw = self.s(120);
             let bh = self.s(34);
-            let desired_pw = pad_x * 2 + bw * 4 + btn_gap * 3;
-            let pw = desired_pw.min((self.width - edge * 2).max(self.s(260)));
+
+            let mut specs: Vec<(String, ButtonAction, i32, Option<(u8, u8, u8)>)> = Vec::new();
+            if sel.entities.url.is_some() {
+                specs.push(("Open link".into(), ButtonAction::OpenEntityUrl, self.s(94), None));
+            }
+            if sel.entities.email.is_some() {
+                specs.push(("Email".into(), ButtonAction::SendEntityEmail, self.s(72), None));
+            }
+            if let Some(col) = &sel.entities.color {
+                specs.push((
+                    col.hex.clone(),
+                    ButtonAction::CopyEntityColor,
+                    self.s(108),
+                    Some((col.r, col.g, col.b)),
+                ));
+            }
+            specs.push(("Search".into(), ButtonAction::SearchText, self.s(82), None));
+            specs.push(("Translate".into(), ButtonAction::Translate, self.s(92), None));
+            specs.push(("Copy text".into(), ButtonAction::CopyText, self.s(96), None));
+            specs.push(("Copy image".into(), ButtonAction::CopyImage, self.s(104), None));
+            specs.push(("Pin".into(), ButtonAction::PinImage, self.s(58), None));
+            specs.push(("Save".into(), ButtonAction::SaveImage, self.s(64), None));
+
+            let desired_btns: i32 = specs.iter().map(|s| s.2).sum::<i32>()
+                + btn_gap * (specs.len() as i32 - 1);
+            let desired_pw = pad_x * 2 + desired_btns;
+            let max_pw = (self.width - edge * 2).max(self.s(260));
+            let pw = desired_pw.min(max_pw);
             let ph = self.s(48);
-            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2).clamp(edge, (self.width - pw - edge).max(edge));
+            let x = (sel.bounds.left() + (sel.bounds.width - pw) / 2)
+                .clamp(edge, (self.width - pw - edge).max(edge));
             let below = sel.bounds.bottom() + gap_y;
             let y = if below + ph <= self.height - edge {
                 below
             } else {
-                (sel.bounds.top() - ph - gap_y).max(min_top).min((self.height - ph - edge).max(edge))
+                (sel.bounds.top() - ph - gap_y)
+                    .max(min_top)
+                    .min((self.height - ph - edge).max(edge))
             };
             self.action_panel_rect = RectI::new(x, y, pw, ph);
-            let eff_bw = ((pw - pad_x * 2 - btn_gap * 3) / 4).max(self.s(56));
+
+            let avail = (pw - pad_x * 2 - btn_gap * (specs.len() as i32 - 1)).max(specs.len() as i32 * 40);
+            let shrink = if desired_btns > avail {
+                avail as f64 / desired_btns.max(1) as f64
+            } else {
+                1.0
+            };
+            let mut bx = x + pad_x;
             let by = y + (ph - bh) / 2;
-            self.action_buttons = vec![
-                UiButton { rect: RectI::new(x + pad_x, by, eff_bw, bh), label: "Search text", action: ButtonAction::SearchText },
-                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap), by, eff_bw, bh), label: "Translate", action: ButtonAction::Translate },
-                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap) * 2, by, eff_bw, bh), label: "Copy text", action: ButtonAction::CopyText },
-                UiButton { rect: RectI::new(x + pad_x + (eff_bw + btn_gap) * 3, by, eff_bw, bh), label: "Copy image", action: ButtonAction::CopyImage },
-            ];
+            for (label, action, w, swatch_rgb) in specs {
+                let eff_w = ((w as f64 * shrink).floor() as i32).max(self.s(46));
+                self.action_buttons.push(UiButton {
+                    rect: RectI::new(bx, by, eff_w, bh),
+                    label,
+                    action,
+                    swatch_rgb,
+                });
+                bx += eff_w + btn_gap;
+            }
         }
     }
 
     fn hit_test_button(&self, pt: PointI) -> Option<ButtonAction> {
-        for b in self.toolbar_buttons.iter().chain(&self.action_buttons).chain(&self.qr_buttons) {
+        for b in self
+            .toolbar_buttons
+            .iter()
+            .chain(&self.action_buttons)
+            .chain(&self.qr_buttons)
+        {
             if b.rect.contains_pt(pt.x, pt.y) && self.is_action_enabled(b.action) {
                 return Some(b.action);
             }
@@ -393,11 +663,15 @@ impl SurfaceState {
         self.hover_line = None;
         self.hover_char = None;
         self.hover_qr = None;
+        self.hover_handle = None;
         self.layout_toolbar();
         self.invalidate_all();
     }
 
-    fn commit(&mut self, sel: SelectionState) {
+    fn commit(&mut self, mut sel: SelectionState) {
+        if sel.text_ready && !sel.text.trim().is_empty() && sel.qr_code.is_none() {
+            sel.entities = detect_entities(&sel.text);
+        }
         if self.history.len() >= 10 {
             self.history.remove(0);
         }
@@ -437,6 +711,10 @@ impl SurfaceState {
     }
 
     fn invalidate_rect(&self, r: RectI) {
+        if self.d2d.is_some() {
+            self.invalidate_all();
+            return;
+        }
         if r.is_empty() { return; }
         let wr = RECT { left: r.left(), top: r.top(), right: r.right(), bottom: r.bottom() };
         unsafe { let _ = InvalidateRect(Some(self.hwnd), Some(&wr), false); }
@@ -483,6 +761,7 @@ impl SurfaceState {
             qr_code: Some(qr),
             auto_classify: false,
             text_ready: true,
+            entities: DetectedEntities::default(),
         });
     }
 
@@ -505,6 +784,7 @@ impl SurfaceState {
             auto_classify: false,
             text: txt,
             text_ready: true,
+            entities: DetectedEntities::default(),
         });
     }
 
@@ -524,6 +804,7 @@ impl SurfaceState {
             auto_classify: false,
             text: g.text.clone(),
             text_ready: true,
+            entities: DetectedEntities::default(),
         });
     }
 
@@ -543,6 +824,7 @@ impl SurfaceState {
             auto_classify: false,
             text: txt,
             text_ready: true,
+            entities: DetectedEntities::default(),
         });
     }
 
@@ -580,6 +862,7 @@ impl SurfaceState {
             auto_classify: false,
             text: txt,
             text_ready: true,
+            entities: DetectedEntities::default(),
         });
     }
 
@@ -587,9 +870,16 @@ impl SurfaceState {
         if bounds.width < 8 || bounds.height < 8 {
             return;
         }
-        let Ok(crop) = self.frame.crop(bounds, polygon.as_deref(), polygon.is_some()) else {
+        let Ok(raw_crop) = self.frame.crop(bounds, polygon.as_deref(), polygon.is_some()) else {
             return;
         };
+        // 2x upscale tiny crops for sharper recognition of small UI text
+        let ocr_crop = if raw_crop.height < 52 || (raw_crop.width < 220 && raw_crop.height < 96) {
+            resize_bgra(&raw_crop, raw_crop.width * 2, raw_crop.height * 2)
+        } else {
+            raw_crop
+        };
+
         self.commit(SelectionState {
             mode: if auto_classify { SelectionMode::Rectangle } else { self.mode },
             bounds,
@@ -601,6 +891,7 @@ impl SurfaceState {
             auto_classify,
             text: String::new(),
             text_ready: false,
+            entities: DetectedEntities::default(),
         });
 
         let version = self.selection_version;
@@ -608,14 +899,19 @@ impl SurfaceState {
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
             let opts = OcrOptions { max_side: 0, include_characters: false, ..Default::default() };
-            let text = match worker::recognize_raw(&crop, opts, None, None, &cancel) {
+            let text = match worker::recognize_raw(&ocr_crop, opts, None, None, &cancel) {
                 Ok(out) => out.document.text.trim().to_string(),
                 Err(_) => String::new(),
             };
             if !cancel.load(Ordering::Relaxed) {
                 let msg = Box::new(CropOcrMsg { version, text });
                 unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_CROP_OCR, WPARAM(0), LPARAM(Box::into_raw(msg) as isize));
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_CROP_OCR,
+                        WPARAM(0),
+                        LPARAM(Box::into_raw(msg) as isize),
+                    );
                 }
             }
         });
@@ -625,28 +921,68 @@ impl SurfaceState {
         let frame = RectI::new(0, 0, self.width, self.height);
         let area = RectI::new(pt.x - 120, pt.y - 55, 240, 110).intersect(frame);
         let Ok(crop) = self.frame.crop(area, None, false) else { return };
+        let upscaled = resize_bgra(&crop, crop.width * 2, crop.height * 2);
         let version = self.selection_version;
         let hwnd_raw = self.hwnd.0 as isize;
         let cancel = self.cancel.clone();
         std::thread::spawn(move || {
             let opts = OcrOptions { max_side: 0, include_characters: true, ..Default::default() };
-            if let Ok(out) = worker::recognize_raw(&crop, opts, None, None, &cancel) {
+            if let Ok(mut out) = worker::recognize_raw(&upscaled, opts, None, None, &cancel) {
+                // Map 2x upscaled coords back to 1x crop space
+                scale_document(&mut out.document, 0.5);
                 let msg = Box::new(PointOcrMsg { version, point: pt, area, doc: out.document });
                 unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_POINT_OCR, WPARAM(0), LPARAM(Box::into_raw(msg) as isize));
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_POINT_OCR,
+                        WPARAM(0),
+                        LPARAM(Box::into_raw(msg) as isize),
+                    );
                 }
             }
         });
+    }
+
+    fn pick_eyedropper_color(&mut self, pt: PointI, copy_rgb: bool) {
+        let Some((r, g, b)) = self.frame.pixel_rgb(pt.x, pt.y) else { return };
+        let col = DetectedColor::from_rgb(r, g, b);
+        let text = if copy_rgb { col.rgb_text.clone() } else { col.hex.clone() };
+        if copy_text_to_clipboard(self.hwnd, &text).is_ok() {
+            history::push_color(col.hex, col.rgb_text);
+            self.toast_text = Some(format!("Copied {text}"));
+            self.invalidate_all();
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), COPIED_CLOSE_TIMER_ID, 240, None);
+            }
+        }
+    }
+
+    fn maybe_quick_copy(&mut self, force_shift: bool) {
+        if !(self.settings.quick_copy_on_release || force_shift) {
+            return;
+        }
+        let Some(sel) = &self.selection else { return };
+        if sel.qr_code.is_some() {
+            self.execute_action(ButtonAction::CopyQrContents);
+        } else if sel.text_ready && !sel.text.trim().is_empty() {
+            self.execute_action(ButtonAction::CopyText);
+        } else if sel.mode == SelectionMode::Rectangle || sel.mode == SelectionMode::Lasso {
+            self.execute_action(ButtonAction::CopyImage);
+        }
     }
 
     fn execute_action(&mut self, action: ButtonAction) {
         match action {
             ButtonAction::ModeSmart => self.set_mode(SelectionMode::Smart),
             ButtonAction::ModeText => self.set_mode(SelectionMode::Text),
+            ButtonAction::ModeRect => self.set_mode(SelectionMode::Rectangle),
+            ButtonAction::ModeLasso => self.set_mode(SelectionMode::Lasso),
+            ButtonAction::ModeEyedropper => self.set_mode(SelectionMode::Eyedropper),
             ButtonAction::Close => self.close_all(),
             ButtonAction::SearchText => {
                 if let Some(sel) = &self.selection {
                     if !sel.text.trim().is_empty() {
+                        history::push_text(sel.text.clone());
                         open_url(&search_url(&self.settings.search_engine, &sel.text));
                         self.close_all();
                     }
@@ -655,6 +991,7 @@ impl SurfaceState {
             ButtonAction::Translate => {
                 if let Some(sel) = &self.selection {
                     if !sel.text.trim().is_empty() {
+                        history::push_text(sel.text.clone());
                         open_url(&translate_url(&self.settings.language, &sel.text));
                         self.close_all();
                     }
@@ -662,7 +999,9 @@ impl SurfaceState {
             }
             ButtonAction::CopyText => {
                 if let Some(sel) = &self.selection {
-                    if sel.text_ready && !sel.text.trim().is_empty() && copy_text_to_clipboard(self.hwnd, sel.text.trim()).is_ok() {
+                    let trimmed = sel.text.trim().to_string();
+                    if sel.text_ready && !trimmed.is_empty() && copy_text_to_clipboard(self.hwnd, &trimmed).is_ok() {
+                        history::push_text(trimmed);
                         self.trigger_copied_feedback(ButtonAction::CopyText);
                     }
                 }
@@ -671,22 +1010,108 @@ impl SurfaceState {
                 if let Some(sel) = &self.selection {
                     if let Ok(crop) = self.frame.crop(sel.bounds, sel.polygon.as_deref(), false) {
                         if copy_bgra_to_clipboard(self.hwnd, &crop).is_ok() {
+                            history::push_image(crop);
                             self.trigger_copied_feedback(ButtonAction::CopyImage);
                         }
                     }
                 }
             }
-            ButtonAction::OpenQrLink => {
+            ButtonAction::PinImage => {
                 if let Some(sel) = &self.selection {
-                    if let Some(url) = get_web_link(&sel.text) {
-                        open_url(&url);
+                    if let Ok(crop) = self.frame.crop(sel.bounds, sel.polygon.as_deref(), false) {
+                        let req = Box::new(PinCaptureRequest {
+                            image: crop,
+                            screen_x: self.monitor_origin.x + sel.bounds.x,
+                            screen_y: self.monitor_origin.y + sel.bounds.y,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(self.host_hwnd),
+                                WM_APP_PIN_CAPTURE,
+                                WPARAM(0),
+                                LPARAM(Box::into_raw(req) as isize),
+                            );
+                        }
                         self.close_all();
+                    }
+                }
+            }
+            ButtonAction::SaveImage => {
+                if let Some(sel) = &self.selection {
+                    if let Ok(crop) = self.frame.crop(sel.bounds, sel.polygon.as_deref(), false) {
+                        let boxed = Box::new(crop);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(self.host_hwnd),
+                                WM_APP_SAVE_CAPTURE,
+                                WPARAM(0),
+                                LPARAM(Box::into_raw(boxed) as isize),
+                            );
+                        }
+                        self.close_all();
+                    }
+                }
+            }
+            ButtonAction::OpenEntityUrl => {
+                if let Some(url) = self.selection.as_ref().and_then(|s| s.entities.url.clone()) {
+                    open_url(&url);
+                    self.close_all();
+                }
+            }
+            ButtonAction::SendEntityEmail => {
+                if let Some(email) = self.selection.as_ref().and_then(|s| s.entities.email.clone()) {
+                    open_url(&format!("mailto:{email}"));
+                    self.close_all();
+                }
+            }
+            ButtonAction::CopyEntityColor => {
+                if let Some(col) = self.selection.as_ref().and_then(|s| s.entities.color.clone()) {
+                    if copy_text_to_clipboard(self.hwnd, &col.hex).is_ok() {
+                        history::push_color(col.hex, col.rgb_text);
+                        self.trigger_copied_feedback(ButtonAction::CopyEntityColor);
+                    }
+                }
+            }
+            ButtonAction::OpenQrLink => {
+                if let Some(url) = self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.qr_code.as_ref())
+                    .and_then(|q| parse_code_payload(&q.text, q.format).open_url())
+                {
+                    open_url(&url);
+                    self.close_all();
+                }
+            }
+            ButtonAction::CopyWifiPassword => {
+                if let Some(ParsedCodePayload::Wifi { password, .. }) = self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.qr_code.as_ref())
+                    .map(|q| parse_code_payload(&q.text, q.format))
+                {
+                    if !password.is_empty() && copy_text_to_clipboard(self.hwnd, &password).is_ok() {
+                        self.trigger_copied_feedback(ButtonAction::CopyWifiPassword);
+                    }
+                }
+            }
+            ButtonAction::CopyWifiSsid => {
+                if let Some(ParsedCodePayload::Wifi { ssid, .. }) = self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.qr_code.as_ref())
+                    .map(|q| parse_code_payload(&q.text, q.format))
+                {
+                    if !ssid.is_empty() && copy_text_to_clipboard(self.hwnd, &ssid).is_ok() {
+                        history::push_text(ssid);
+                        self.trigger_copied_feedback(ButtonAction::CopyWifiSsid);
                     }
                 }
             }
             ButtonAction::CopyQrContents => {
                 if let Some(sel) = &self.selection {
                     if copy_text_to_clipboard(self.hwnd, &sel.text).is_ok() {
+                        history::push_text(sel.text.clone());
                         self.trigger_copied_feedback(ButtonAction::CopyQrContents);
                     }
                 }
@@ -710,6 +1135,287 @@ impl SurfaceState {
         }
     }
 
+    fn paint_d2d(&mut self) -> bool {
+        self.ensure_d2d();
+        let Some(d2d) = &self.d2d else { return false };
+
+        d2d.begin();
+        // 1. Frame + animated entrance scrim
+        d2d.draw_frame_with_scrim(self.scrim_alpha);
+
+        // 2. Unshaded selection area + border / resize handles
+        if let Some(sel) = &self.selection {
+            if sel.qr_code.is_none() || self.mode != SelectionMode::Smart {
+                if let Some(poly) = sel.polygon.as_deref().filter(|p| p.len() >= 3) {
+                    d2d.draw_unshaded_polygon(sel.bounds, poly);
+                    d2d.draw_smooth_lasso(poly, true);
+                } else {
+                    d2d.draw_unshaded_rect(sel.bounds);
+                    d2d.draw_selection_rect(sel.bounds, self.has_resizable_rect(), self.dpi);
+                }
+            }
+        }
+
+        // 3. Smart/Text Live Text-style soft pill highlights
+        if matches!(self.mode, SelectionMode::Smart | SelectionMode::Text) {
+            let (drag_range, drag_char_range, sel_words) = self.active_text_highlights();
+            if let Some(cr) = drag_char_range {
+                for wi in cr.first.word_index..=cr.last.word_index.min(self.hits.len().saturating_sub(1)) {
+                    let w = &self.hits[wi].word;
+                    let (f, l) = character_indices(cr, wi, w);
+                    d2d.draw_text_pill(selected_bounds(w, f, l).to_rect_i32());
+                }
+            } else if let Some((lo, hi)) = drag_range {
+                for wi in lo..=hi.min(self.hits.len().saturating_sub(1)) {
+                    d2d.draw_text_pill(self.hits[wi].word.bounds.to_rect_i32());
+                }
+            } else if let Some(words) = sel_words {
+                for &wi in words {
+                    if wi < self.hits.len() {
+                        d2d.draw_text_pill(self.hits[wi].word.bounds.to_rect_i32());
+                    }
+                }
+            }
+
+            for focus_wi in [
+                self.hover_word,
+                if self.focused_word != self.hover_word { self.focused_word } else { None },
+            ] {
+                if let Some(wi) = focus_wi {
+                    if wi < self.hits.len() {
+                        let b = self.focus_box_for_word(wi);
+                        d2d.draw_hover_pill(b);
+                    }
+                }
+            }
+        }
+
+        // 4. Smart mode QR & barcode highlights with format badge
+        if self.mode == SelectionMode::Smart && !self.qr_targets.is_empty() {
+            for (qi, qr) in self.qr_targets.iter().enumerate() {
+                let active = self.hover_qr == Some(qi)
+                    || self.selection.as_ref().and_then(|s| s.qr_code.as_ref()) == Some(qr);
+                d2d.draw_barcode_highlight(qr.bounds, active, qr.format.display_name(), self.dpi);
+            }
+        }
+
+        // 5. Active drag preview (rectangle or smooth Bezier lasso)
+        if self.dragging && self.active_handle.is_none() {
+            if let (Some(start), Some(&end)) = (self.start, self.drawing.last()) {
+                if !is_tap(start, end) {
+                    let area_drag = self.mode == SelectionMode::Rectangle
+                        || (self.mode == SelectionMode::Smart && self.drag_group.is_none())
+                        || (matches!(self.mode, SelectionMode::Smart | SelectionMode::Text)
+                            && self.drag_group.is_some()
+                            && self.find_word_at(end, true).is_none());
+                    if area_drag {
+                        let r = rect_between(start, end, self.width, self.height);
+                        d2d.draw_unshaded_rect(r);
+                        d2d.draw_selection_rect(r, false, self.dpi);
+                    }
+                }
+                if self.mode == SelectionMode::Lasso && self.drawing.len() > 1 {
+                    d2d.draw_smooth_lasso(&self.drawing, false);
+                }
+            }
+        }
+
+        // 6. Floating translucent glass toolbar, action bar, and QR/barcode panel
+        self.draw_d2d_panel(d2d, self.toolbar_rect, &self.toolbar_buttons, None, true);
+        if !self.action_panel_rect.is_empty() {
+            self.draw_d2d_panel(d2d, self.action_panel_rect, &self.action_buttons, None, false);
+        }
+        if !self.qr_panel_rect.is_empty() {
+            let qr_info = self
+                .selection
+                .as_ref()
+                .and_then(|s| s.qr_code.as_ref())
+                .map(|q| {
+                    let parsed = parse_code_payload(&q.text, q.format);
+                    (parsed.header_badge(q.format), parsed.preview_text())
+                });
+            self.draw_d2d_panel(
+                d2d,
+                self.qr_panel_rect,
+                &self.qr_buttons,
+                qr_info.as_ref().map(|(b, p)| (b.as_str(), p.as_str())),
+                false,
+            );
+        }
+
+        // 7. Pixel magnifying loupe (Eyedropper, Rectangle/Lasso drag, Resize, Alt, or Z toggle)
+        if self.show_loupe_now() {
+            if let Some(cur) = self.cursor_pos {
+                d2d.draw_loupe(
+                    &self.frame,
+                    cur,
+                    self.width,
+                    self.height,
+                    self.dpi,
+                    self.mode == SelectionMode::Eyedropper,
+                );
+            }
+        }
+
+        // 8. Toast notification (e.g. Eyedropper color copied)
+        if let Some(toast) = &self.toast_text {
+            let tw = self.s(190);
+            let th = self.s(38);
+            let tx = (self.width - tw) / 2;
+            let ty = self.s(74);
+            let r = RectI::new(tx, ty, tw, th);
+            d2d.draw_button(
+                r,
+                toast,
+                self.s(10) as f32,
+                rgba(36, 134, 88, 0.95),
+                rgba(90, 206, 146, 0.95),
+                rgba(255, 255, 255, 1.0),
+                None,
+                self.dpi,
+            );
+        }
+
+        if d2d.end().is_err() {
+            // Recreate render target on device loss next paint
+            self.d2d = None;
+            self.d2d_attempted = false;
+        }
+        true
+    }
+
+    fn draw_d2d_panel(
+        &self,
+        d2d: &D2dOverlayRenderer,
+        panel: RectI,
+        buttons: &[UiButton],
+        code_preview: Option<(&str, &str)>,
+        is_toolbar: bool,
+    ) {
+        if panel.is_empty() {
+            return;
+        }
+        let radius = self.s(11).max(6) as f32;
+        let btn_radius = self.s(7).max(4) as f32;
+        d2d.draw_glass_panel(panel, radius);
+
+        if let Some((badge, preview)) = code_preview {
+            d2d.draw_code_preview_box(panel, badge, preview, self.dpi);
+        }
+
+        let scanning_crop = self.selection.as_ref().is_some_and(|s| !s.text_ready);
+        for btn in buttons {
+            let active_mode = matches!(
+                (btn.action, self.mode),
+                (ButtonAction::ModeSmart, SelectionMode::Smart)
+                    | (ButtonAction::ModeText, SelectionMode::Text)
+                    | (ButtonAction::ModeRect, SelectionMode::Rectangle)
+                    | (ButtonAction::ModeLasso, SelectionMode::Lasso)
+                    | (ButtonAction::ModeEyedropper, SelectionMode::Eyedropper)
+            );
+            let enabled = self.is_action_enabled(btn.action);
+            let copied = self.copied_feedback == Some(btn.action);
+            let hovered = enabled && self.hover_btn == Some(btn.action);
+            let (fill, border, text_col) = if copied {
+                (rgba(36, 134, 88, 0.96), rgba(88, 204, 144, 0.96), rgba(255, 255, 255, 1.0))
+            } else if !enabled {
+                (rgba(32, 40, 56, 0.72), rgba(54, 66, 86, 0.55), rgba(116, 130, 152, 0.85))
+            } else if active_mode {
+                (rgba(67, 118, 212, 0.96), rgba(114, 164, 246, 0.96), rgba(248, 251, 255, 1.0))
+            } else if hovered {
+                (rgba(62, 86, 136, 0.94), rgba(110, 146, 206, 0.92), rgba(248, 251, 255, 1.0))
+            } else {
+                (rgba(44, 60, 94, 0.86), rgba(78, 104, 152, 0.65), rgba(238, 244, 252, 0.98))
+            };
+            let label = if copied {
+                "Copied!"
+            } else if scanning_crop && btn.action == ButtonAction::CopyText {
+                "Scanning…"
+            } else {
+                btn.label.as_str()
+            };
+            d2d.draw_button(
+                btn.rect,
+                label,
+                btn_radius,
+                fill,
+                border,
+                text_col,
+                btn.swatch_rgb,
+                self.dpi,
+            );
+        }
+
+        if is_toolbar && self.ocr_scanning {
+            if let Some(last_btn) = buttons.last() {
+                let sx = last_btn.rect.right() + self.s(6);
+                let ex = panel.right() - self.s(6);
+                if ex > sx + self.s(20) {
+                    d2d.draw_small_text_centered(
+                        "Scanning…",
+                        RectI::from_ltrb(sx, panel.top(), ex, panel.bottom()),
+                        rgba(156, 198, 255, 0.95),
+                    );
+                }
+            }
+        }
+    }
+
+    fn active_text_highlights(&self) -> (Option<(usize, usize)>, Option<OcrTextRange>, Option<&HashSet<usize>>) {
+        let mut drag_range: Option<(usize, usize)> = None;
+        let mut drag_char_range: Option<OcrTextRange> = None;
+        let mut sel_words: Option<&HashSet<usize>> = None;
+
+        if self.dragging && self.active_handle.is_none() {
+            if let (Some(gi), Some(start), Some(&end)) = (self.drag_group, self.start, self.drawing.last()) {
+                if is_tap(start, end) {
+                    if self.mode == SelectionMode::Text {
+                        if let Some(wi) = self.drag_word_start {
+                            let pos = position_at(&self.hits, wi, start);
+                            drag_char_range = Some(OcrTextRange::between(pos, pos));
+                        }
+                    } else if let Some((f, l)) = tap_range(&self.hits, &self.groups[gi], self.drag_word_start, false) {
+                        drag_range = Some((f, l));
+                    }
+                } else if let (Some(ws), Some(we)) = (self.drag_word_start, self.find_word_at(end, true)) {
+                    if self.mode == SelectionMode::Smart {
+                        drag_range = Some((ws.min(we), ws.max(we)));
+                    } else {
+                        drag_char_range = Some(OcrTextRange::between(
+                            position_at(&self.hits, ws, start),
+                            position_at(&self.hits, we, end),
+                        ));
+                    }
+                }
+            }
+        } else if let Some(sel) = &self.selection {
+            if sel.mode == SelectionMode::Text {
+                sel_words = sel.selected_words.as_ref();
+                drag_char_range = sel.char_range;
+            }
+        }
+        (drag_range, drag_char_range, sel_words)
+    }
+
+    fn focus_box_for_word(&self, wi: usize) -> RectI {
+        if self.mode == SelectionMode::Text {
+            let ci = if Some(wi) == self.hover_word {
+                self.hover_char.map(|p| p.character_index)
+            } else if Some(wi) == self.focused_word {
+                Some(self.focused_char)
+            } else {
+                None
+            };
+            match ci {
+                Some(c) => selected_bounds(&self.hits[wi].word, c, c).to_rect_i32(),
+                None => self.hits[wi].word.bounds.to_rect_i32(),
+            }
+        } else {
+            self.hits[wi].word.bounds.to_rect_i32()
+        }
+    }
+
+    /// GDI fallback renderer (also used by offscreen demo harness `tools/native_demo.rs`).
     fn paint(&self, hdc: HDC, dirty: RECT) {
         unsafe {
             let clip = RectI::from_ltrb(dirty.left, dirty.top, dirty.right, dirty.bottom)
@@ -726,11 +1432,9 @@ impl SurfaceState {
             let ox = -clip.x;
             let oy = -clip.y;
 
-            // 1. Pre-shaded background (fast BitBlt)
             let old_src = SelectObject(src_dc, self.shaded_dib.into());
             let _ = BitBlt(mem_dc, 0, 0, clip.width, clip.height, Some(src_dc), clip.x, clip.y, SRCCOPY);
 
-            // 2. Unshaded selection area
             if let Some(sel) = &self.selection {
                 if sel.qr_code.is_none() || self.mode != SelectionMode::Smart {
                     let inter = sel.bounds.intersect(clip);
@@ -772,41 +1476,8 @@ impl SurfaceState {
                 }
             }
 
-            // 3. Smart/Text word & character highlights
             if matches!(self.mode, SelectionMode::Smart | SelectionMode::Text) {
-                let mut drag_range: Option<(usize, usize)> = None;
-                let mut drag_char_range: Option<OcrTextRange> = None;
-                let mut sel_words: Option<&HashSet<usize>> = None;
-
-                if self.dragging {
-                    if let (Some(gi), Some(start), Some(&end)) = (self.drag_group, self.start, self.drawing.last()) {
-                        if is_tap(start, end) {
-                            if self.mode == SelectionMode::Text {
-                                if let Some(wi) = self.drag_word_start {
-                                    let pos = position_at(&self.hits, wi, start);
-                                    drag_char_range = Some(OcrTextRange::between(pos, pos));
-                                }
-                            } else if let Some((f, l)) = tap_range(&self.hits, &self.groups[gi], self.drag_word_start, false) {
-                                drag_range = Some((f, l));
-                            }
-                        } else if let (Some(ws), Some(we)) = (self.drag_word_start, self.find_word_at(end, true)) {
-                            if self.mode == SelectionMode::Smart {
-                                drag_range = Some((ws.min(we), ws.max(we)));
-                            } else {
-                                drag_char_range = Some(OcrTextRange::between(
-                                    position_at(&self.hits, ws, start),
-                                    position_at(&self.hits, we, end),
-                                ));
-                            }
-                        }
-                    }
-                } else if let Some(sel) = &self.selection {
-                    if sel.mode == SelectionMode::Text {
-                        sel_words = sel.selected_words.as_ref();
-                        drag_char_range = sel.char_range;
-                    }
-                }
-
+                let (drag_range, drag_char_range, sel_words) = self.active_text_highlights();
                 if let Some(cr) = drag_char_range {
                     for wi in cr.first.word_index..=cr.last.word_index.min(self.hits.len().saturating_sub(1)) {
                         let w = &self.hits[wi].word;
@@ -837,21 +1508,7 @@ impl SurfaceState {
                 for focus_wi in [self.hover_word, if self.focused_word != self.hover_word { self.focused_word } else { None }] {
                     if let Some(wi) = focus_wi {
                         if wi < self.hits.len() {
-                            let b = if self.mode == SelectionMode::Text {
-                                let ci = if Some(wi) == self.hover_word {
-                                    self.hover_char.map(|p| p.character_index)
-                                } else if Some(wi) == self.focused_word {
-                                    Some(self.focused_char)
-                                } else {
-                                    None
-                                };
-                                match ci {
-                                    Some(c) => selected_bounds(&self.hits[wi].word, c, c).to_rect_i32(),
-                                    None => self.hits[wi].word.bounds.to_rect_i32(),
-                                }
-                            } else {
-                                self.hits[wi].word.bounds.to_rect_i32()
-                            };
+                            let b = self.focus_box_for_word(wi);
                             if b.inflate(2, 2).intersects(clip) {
                                 draw_focus_rect(mem_dc, b, ox, oy);
                             }
@@ -860,7 +1517,6 @@ impl SurfaceState {
                 }
             }
 
-            // 4. Smart mode QR highlights (bright cutout + border)
             if self.mode == SelectionMode::Smart && !self.qr_targets.is_empty() {
                 SelectObject(src_dc, self.frame_dib.into());
                 let edge_pen = CreatePen(PS_SOLID, 5, COLORREF(rgb(20, 26, 41)));
@@ -899,8 +1555,7 @@ impl SurfaceState {
                 let _ = DeleteObject(active_pen.into());
             }
 
-            // 5. Active drag preview (rectangle or lasso)
-            if self.dragging {
+            if self.dragging && self.active_handle.is_none() {
                 if let (Some(start), Some(&end)) = (self.start, self.drawing.last()) {
                     if !is_tap(start, end) {
                         let area_drag = self.mode == SelectionMode::Rectangle
@@ -927,17 +1582,17 @@ impl SurfaceState {
                 }
             }
 
-            // 6. Floating dark toolbar, action panel, and QR preview panel
             self.draw_panel_and_buttons(mem_dc, self.toolbar_rect, &self.toolbar_buttons, ox, oy, None, true);
             if !self.action_panel_rect.is_empty() {
                 self.draw_panel_and_buttons(mem_dc, self.action_panel_rect, &self.action_buttons, ox, oy, None, false);
             }
             if !self.qr_panel_rect.is_empty() {
-                let qr_text = self.selection.as_ref().and_then(|s| s.qr_code.as_ref()).map(|q| q.text.as_str());
-                self.draw_panel_and_buttons(mem_dc, self.qr_panel_rect, &self.qr_buttons, ox, oy, qr_text, false);
+                let qr_text = self.selection.as_ref().and_then(|s| s.qr_code.as_ref()).map(|q| {
+                    parse_code_payload(&q.text, q.format).preview_text()
+                });
+                self.draw_panel_and_buttons(mem_dc, self.qr_panel_rect, &self.qr_buttons, ox, oy, qr_text.as_deref(), false);
             }
 
-            // Blit completed backbuffer to screen
             let _ = BitBlt(hdc, clip.x, clip.y, clip.width, clip.height, Some(mem_dc), 0, 0, SRCCOPY);
 
             SelectObject(src_dc, old_src);
@@ -981,7 +1636,7 @@ impl SurfaceState {
                     left: panel.left() + pad + ox,
                     top: panel.top() + pad + oy,
                     right: panel.right() - pad + ox,
-                    bottom: panel.top() + self.s(54) + oy,
+                    bottom: panel.top() + self.s(64) + oy,
                 };
                 let preview_bg = CreateSolidBrush(COLORREF(rgb(20, 26, 41)));
                 let _ = FillRect(hdc, &box_r, preview_bg);
@@ -1001,7 +1656,11 @@ impl SurfaceState {
             for btn in buttons {
                 let active_mode = matches!(
                     (btn.action, self.mode),
-                    (ButtonAction::ModeSmart, SelectionMode::Smart) | (ButtonAction::ModeText, SelectionMode::Text)
+                    (ButtonAction::ModeSmart, SelectionMode::Smart)
+                        | (ButtonAction::ModeText, SelectionMode::Text)
+                        | (ButtonAction::ModeRect, SelectionMode::Rectangle)
+                        | (ButtonAction::ModeLasso, SelectionMode::Lasso)
+                        | (ButtonAction::ModeEyedropper, SelectionMode::Eyedropper)
                 );
                 let enabled = self.is_action_enabled(btn.action);
                 let copied = self.copied_feedback == Some(btn.action);
@@ -1032,7 +1691,7 @@ impl SurfaceState {
                 } else if scanning_crop && btn.action == ButtonAction::CopyText {
                     "Scanning…"
                 } else {
-                    btn.label
+                    btn.label.as_str()
                 };
                 let _ = SetTextColor(hdc, COLORREF(text_color));
                 let mut tr = RECT {
@@ -1116,7 +1775,10 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         if let Ok(h) = hwnd {
             if !h.is_invalid() {
                 let show_cmd = if hwnds.is_empty() { SW_SHOW } else { SW_SHOWNOACTIVATE };
-                unsafe { let _ = ShowWindow(h, show_cmd); }
+                unsafe {
+                    let _ = ShowWindow(h, show_cmd);
+                    let _ = SetTimer(Some(h), ANIM_TIMER_ID, 16, None);
+                }
                 let focus = unsafe {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
@@ -1126,7 +1788,6 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
                         None
                     }
                 };
-                // Zero-copy Arc clone for QR scanning on each monitor.
                 spawn_qr_scan(h, frame_arc.clone(), shared_cancel.clone());
                 ocr_jobs.push((h.0 as isize, frame_arc, focus));
                 hwnds.push(h);
@@ -1138,9 +1799,6 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
         }
     }
 
-    // Strict cursor-monitor-first OCR queue: frames are sorted with the cursor monitor at index 0,
-    // so running them in order on one coordinator thread guarantees secondary monitors never race
-    // ahead of the user's active screen on the worker mutex.
     if !ocr_jobs.is_empty() {
         let cancel = shared_cancel.clone();
         std::thread::spawn(move || {
@@ -1186,9 +1844,6 @@ pub fn open_overlays(frames: Vec<MonitorFrame>, settings: &AppSettings, host_hwn
 fn activate_overlays(hwnds: &[HWND]) {
     let Some(&first) = hwnds.first() else { return };
     unsafe {
-        // Acquire foreground activation reliably even when triggered from a background
-        // hold shortcut so the Taskbar yields to the fullscreen overlay and shell popups
-        // (such as the Start Menu) dismiss instead of staying above it.
         let _ = SetForegroundWindow(first);
         if GetForegroundWindow() != first {
             let fg = GetForegroundWindow();
@@ -1300,6 +1955,33 @@ fn register_class() {
     });
 }
 
+fn apply_resize(origin: RectI, handle: ResizeHandle, start: PointI, cur: PointI, w: i32, h: i32) -> RectI {
+    let dx = cur.x - start.x;
+    let dy = cur.y - start.y;
+    let mut l = origin.left();
+    let mut t = origin.top();
+    let mut r = origin.right();
+    let mut b = origin.bottom();
+    match handle {
+        ResizeHandle::Move => {
+            let nl = (l + dx).clamp(0, (w - origin.width).max(0));
+            let nt = (t + dy).clamp(0, (h - origin.height).max(0));
+            return RectI::new(nl, nt, origin.width, origin.height);
+        }
+        ResizeHandle::Nw => { l += dx; t += dy; }
+        ResizeHandle::N => { t += dy; }
+        ResizeHandle::Ne => { r += dx; t += dy; }
+        ResizeHandle::E => { r += dx; }
+        ResizeHandle::Se => { r += dx; b += dy; }
+        ResizeHandle::S => { b += dy; }
+        ResizeHandle::Sw => { l += dx; b += dy; }
+        ResizeHandle::W => { l += dx; }
+    }
+    let (l2, r2) = if l <= r { (l, r) } else { (r, l) };
+    let (t2, b2) = if t <= b { (t, b) } else { (b, t) };
+    RectI::from_ltrb(l2.clamp(0, w), t2.clamp(0, h), r2.clamp(0, w), b2.clamp(0, h))
+}
+
 unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
         let cs = unsafe { &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW) };
@@ -1322,18 +2004,34 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            st.paint(hdc, ps.rcPaint);
-            unsafe { let _ = EndPaint(hwnd, &ps); }
+            if st.paint_d2d() {
+                unsafe { let _ = ValidateRect(Some(hwnd), None); }
+            } else {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                st.paint(hdc, ps.rcPaint);
+                unsafe { let _ = EndPaint(hwnd, &ps); }
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let is_hand = st.hover_btn.is_some()
+            let id = if st.hover_btn.is_some()
                 || st.hover_qr.is_some()
                 || st.hover_word.is_some()
-                || st.hover_line.is_some();
-            let id = if is_hand { IDC_HAND } else { IDC_CROSS };
+                || st.hover_line.is_some()
+            {
+                IDC_HAND
+            } else if let Some(h) = st.active_handle.or(st.hover_handle) {
+                match h {
+                    ResizeHandle::Nw | ResizeHandle::Se => IDC_SIZENWSE,
+                    ResizeHandle::Ne | ResizeHandle::Sw => IDC_SIZENESW,
+                    ResizeHandle::N | ResizeHandle::S => IDC_SIZENS,
+                    ResizeHandle::E | ResizeHandle::W => IDC_SIZEWE,
+                    ResizeHandle::Move => IDC_SIZEALL,
+                }
+            } else {
+                IDC_CROSS
+            };
             unsafe {
                 if let Ok(c) = LoadCursorW(None, id) {
                     let _: HCURSOR = SetCursor(Some(c));
@@ -1341,8 +2039,17 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             }
             LRESULT(1)
         }
+        WM_RBUTTONUP => {
+            if st.selection.is_some() {
+                st.clear_selection();
+            } else {
+                st.close_all();
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let pt = lparam_point(lparam);
+            st.cursor_pos = Some(st.clamp(pt));
             if let Some(act) = st.hit_test_button(pt) {
                 st.execute_action(act);
                 return LRESULT(0);
@@ -1356,6 +2063,22 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 }
                 let _ = SetFocus(Some(hwnd));
             }
+            if st.mode == SelectionMode::Eyedropper {
+                let shift = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
+                st.pick_eyedropper_color(st.clamp(pt), shift);
+                return LRESULT(0);
+            }
+            // Check rectangle resize/move handles before starting a new selection
+            if let Some(handle) = st.hit_test_resize_handle(pt) {
+                st.active_handle = Some(handle);
+                st.resize_origin = st.selection.as_ref().unwrap().bounds;
+                st.start = Some(st.clamp(pt));
+                st.dragging = true;
+                unsafe { let _ = SetCapture(hwnd); }
+                st.invalidate_all();
+                return LRESULT(0);
+            }
+
             st.keyboard_anchor = None;
             if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
                 st.drag_word_start = st.find_word_at(pt, false);
@@ -1415,64 +2138,88 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 }
             }
             let pt = lparam_point(lparam);
-            if !st.dragging {
-                let btn = st.hit_test_button(pt);
-                if btn != st.hover_btn {
-                    st.hover_btn = btn;
-                    st.invalidate_rect(st.toolbar_rect);
-                    st.invalidate_rect(st.action_panel_rect);
-                    st.invalidate_rect(st.qr_panel_rect);
-                }
-                let qr = if btn.is_none() { st.find_qr_at(pt) } else { None };
-                let text_mode = btn.is_none() && qr.is_none() && matches!(st.mode, SelectionMode::Smart | SelectionMode::Text);
-                let hw = if text_mode { st.find_word_at(pt, false) } else { None };
-                let hl = if text_mode { st.find_group_at(pt, hw) } else { None };
-                let hc = if st.mode == SelectionMode::Text {
-                    hw.map(|wi| position_at(&st.hits, wi, pt))
-                } else {
-                    None
-                };
-                if hw != st.hover_word || hl != st.hover_line || qr != st.hover_qr || hc != st.hover_char {
-                    let old_w = st.hover_word;
-                    let old_q = st.hover_qr;
-                    st.hover_word = hw;
-                    st.hover_line = hl;
-                    st.hover_qr = qr;
-                    st.hover_char = hc;
-                    for wi in [old_w, hw].into_iter().flatten() {
-                        if wi < st.hits.len() {
-                            st.invalidate_rect(st.hits[wi].word.bounds.to_rect_i32().inflate(4, 4));
+            let clamped = st.clamp(pt);
+            st.cursor_pos = Some(clamped);
+
+            if st.dragging {
+                if let (Some(handle), Some(start)) = (st.active_handle, st.start) {
+                    let next = apply_resize(st.resize_origin, handle, start, clamped, st.width, st.height);
+                    if next.width >= 8 && next.height >= 8 {
+                        if let Some(sel) = &mut st.selection {
+                            sel.bounds = next;
                         }
+                        st.layout_selection_panels();
+                        st.invalidate_all();
                     }
-                    for qi in [old_q, qr].into_iter().flatten() {
-                        if qi < st.qr_targets.len() {
-                            st.invalidate_rect(st.qr_targets[qi].bounds.inflate(6, 6));
+                    return LRESULT(0);
+                }
+                if let Some(&prev) = st.drawing.last() {
+                    if dist_sq(prev, clamped) <= 9 {
+                        return LRESULT(0);
+                    }
+                    if st.mode == SelectionMode::Lasso || st.drawing.len() < 2 {
+                        st.drawing.push(clamped);
+                    } else {
+                        *st.drawing.last_mut().unwrap() = clamped;
+                    }
+                    if st.mode == SelectionMode::Rectangle || (st.mode == SelectionMode::Smart && st.drag_group.is_none()) {
+                        if let Some(s) = st.start {
+                            let r1 = rect_between(s, prev, st.width, st.height).inflate(8, 8);
+                            let r2 = rect_between(s, clamped, st.width, st.height).inflate(8, 8);
+                            st.invalidate_rect(r1.union(r2));
                         }
+                    } else if st.mode == SelectionMode::Lasso {
+                        st.invalidate_rect(rect_between(prev, clamped, st.width, st.height).inflate(8, 8));
+                    } else {
+                        st.invalidate_all();
                     }
                 }
                 return LRESULT(0);
             }
-            let clamped = st.clamp(pt);
-            if let Some(&prev) = st.drawing.last() {
-                if dist_sq(prev, clamped) <= 9 {
-                    return LRESULT(0);
-                }
-                if st.mode == SelectionMode::Lasso || st.drawing.len() < 2 {
-                    st.drawing.push(clamped);
-                } else {
-                    *st.drawing.last_mut().unwrap() = clamped;
-                }
-                if st.mode == SelectionMode::Rectangle || (st.mode == SelectionMode::Smart && st.drag_group.is_none()) {
-                    if let Some(s) = st.start {
-                        let r1 = rect_between(s, prev, st.width, st.height).inflate(8, 8);
-                        let r2 = rect_between(s, clamped, st.width, st.height).inflate(8, 8);
-                        st.invalidate_rect(r1.union(r2));
+
+            let btn = st.hit_test_button(pt);
+            if btn != st.hover_btn {
+                st.hover_btn = btn;
+                st.invalidate_rect(st.toolbar_rect);
+                st.invalidate_rect(st.action_panel_rect);
+                st.invalidate_rect(st.qr_panel_rect);
+            }
+            let hh = if btn.is_none() { st.hit_test_resize_handle(pt) } else { None };
+            if hh != st.hover_handle {
+                st.hover_handle = hh;
+            }
+            let qr = if btn.is_none() && hh.is_none() { st.find_qr_at(pt) } else { None };
+            let text_mode = btn.is_none()
+                && hh.is_none()
+                && qr.is_none()
+                && matches!(st.mode, SelectionMode::Smart | SelectionMode::Text);
+            let hw = if text_mode { st.find_word_at(pt, false) } else { None };
+            let hl = if text_mode { st.find_group_at(pt, hw) } else { None };
+            let hc = if st.mode == SelectionMode::Text {
+                hw.map(|wi| position_at(&st.hits, wi, pt))
+            } else {
+                None
+            };
+            if hw != st.hover_word || hl != st.hover_line || qr != st.hover_qr || hc != st.hover_char {
+                let old_w = st.hover_word;
+                let old_q = st.hover_qr;
+                st.hover_word = hw;
+                st.hover_line = hl;
+                st.hover_qr = qr;
+                st.hover_char = hc;
+                for wi in [old_w, hw].into_iter().flatten() {
+                    if wi < st.hits.len() {
+                        st.invalidate_rect(st.hits[wi].word.bounds.to_rect_i32().inflate(4, 4));
                     }
-                } else if st.mode == SelectionMode::Lasso {
-                    st.invalidate_rect(rect_between(prev, clamped, st.width, st.height).inflate(8, 8));
-                } else {
-                    st.invalidate_all();
                 }
+                for qi in [old_q, qr].into_iter().flatten() {
+                    if qi < st.qr_targets.len() {
+                        st.invalidate_rect(st.qr_targets[qi].bounds.inflate(6, 6));
+                    }
+                }
+            }
+            if st.show_loupe_now() {
+                st.invalidate_all();
             }
             LRESULT(0)
         }
@@ -1482,13 +2229,29 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             }
             unsafe { let _ = ReleaseCapture(); }
             st.dragging = false;
+            let shift_held = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
             let end = st.clamp(lparam_point(lparam));
+
+            if st.active_handle.take().is_some() {
+                st.start = None;
+                if let Some(bounds) = st.selection.as_ref().map(|s| s.bounds) {
+                    if bounds.width >= 8 && bounds.height >= 8 {
+                        st.select_shape(bounds, None, false);
+                    }
+                }
+                st.invalidate_all();
+                return LRESULT(0);
+            }
+
+            let mut made_selection = false;
             if let Some(start) = st.start {
                 if is_tap(start, end) {
                     if let Some(qi) = st.find_qr_at(start) {
                         st.select_qr(qi);
+                        made_selection = true;
                     } else if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) && st.drag_group.is_some() {
                         st.select_at_point(st.drag_group.unwrap(), st.drag_word_start, start);
+                        made_selection = true;
                     } else if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
                         st.recognize_at_point(end);
                     }
@@ -1506,13 +2269,16 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                             st.keyboard_anchor = Some(first);
                             st.select_characters(OcrTextRange::between(first, last));
                         }
+                        made_selection = true;
                     } else {
                         let bounds = rect_between(start, end, st.width, st.height);
                         let words = words_inside(&st.hits, bounds);
                         if !words.is_empty() {
                             st.select_spatial_words(bounds, &words);
+                            made_selection = true;
                         } else if st.mode == SelectionMode::Smart {
                             st.select_shape(bounds, None, true);
+                            made_selection = true;
                         }
                     }
                 } else if st.mode == SelectionMode::Smart {
@@ -1524,37 +2290,55 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                         } else {
                             st.select_shape(bounds, None, true);
                         }
+                        made_selection = true;
                     } else {
                         st.recognize_at_point(end);
                     }
                 } else if st.mode == SelectionMode::Rectangle {
                     st.select_shape(rect_between(start, end, st.width, st.height), None, false);
+                    made_selection = true;
                 } else if st.mode == SelectionMode::Lasso {
                     st.drawing.push(end);
                     let poly = st.drawing.clone();
                     let bounds = lasso_bounds(&poly, st.width, st.height);
                     st.select_shape(bounds, Some(poly), false);
+                    made_selection = true;
                 }
             }
             st.start = None;
             st.drawing.clear();
             st.drag_word_start = None;
             st.drag_group = None;
+            if made_selection {
+                st.maybe_quick_copy(shift_held);
+            }
             st.invalidate_all();
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             st.mouse_tracking = false;
+            st.cursor_pos = None;
             st.hover_word = None;
             st.hover_line = None;
             st.hover_char = None;
             st.hover_qr = None;
             st.hover_btn = None;
+            st.hover_handle = None;
             st.invalidate_all();
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == COPIED_CLOSE_TIMER_ID {
+            if wparam.0 == ANIM_TIMER_ID {
+                let elapsed = st.opened_at.elapsed().as_secs_f32();
+                let t = (elapsed / 0.12).clamp(0.0, 1.0);
+                // Ease-out cubic
+                let eased = 1.0 - (1.0 - t).powi(3);
+                st.scrim_alpha = 0.42 * eased;
+                if t >= 1.0 {
+                    unsafe { let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID); }
+                }
+                st.invalidate_all();
+            } else if wparam.0 == COPIED_CLOSE_TIMER_ID {
                 unsafe { let _ = KillTimer(Some(hwnd), COPIED_CLOSE_TIMER_ID); }
                 st.close_all();
             }
@@ -1566,6 +2350,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 return LRESULT(0);
             }
             if wparam.0 as u16 == VK_MENU.0 {
+                st.invalidate_all();
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1577,7 +2362,6 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             match vk {
                 0x1B => st.close_all(), // Esc
                 0x43 if ctrl => {
-                    // Ctrl+C: copy QR contents, selected text, or cropped image.
                     if let Some(sel) = &st.selection {
                         if sel.qr_code.is_some() {
                             st.execute_action(ButtonAction::CopyQrContents);
@@ -1588,12 +2372,19 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                         }
                     }
                 }
+                0x53 if ctrl => st.execute_action(ButtonAction::SaveImage), // Ctrl+S
                 0x5A if ctrl => st.undo(), // Ctrl+Z
+                0x5A => {
+                    st.loupe_pinned = !st.loupe_pinned;
+                    st.invalidate_all();
+                } // Z toggles magnifying loupe
+                0x50 => st.execute_action(ButtonAction::PinImage), // P pins selection
                 0x2E | 0x08 => st.clear_selection(), // Delete / Backspace
                 0x41 => st.set_mode(SelectionMode::Smart), // A
                 0x54 => st.set_mode(SelectionMode::Text), // T
                 0x52 => st.set_mode(SelectionMode::Rectangle), // R
                 0x4C => st.set_mode(SelectionMode::Lasso), // L
+                0x45 => st.set_mode(SelectionMode::Eyedropper), // E
                 0x51 if st.mode == SelectionMode::Smart && !st.qr_targets.is_empty() => {
                     let cur = st.selection.as_ref().and_then(|s| s.qr_code.as_ref())
                         .and_then(|q| st.qr_targets.iter().position(|t| t == q));
@@ -1694,9 +2485,11 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 if let Some(sel) = &mut st.selection {
                     sel.text = msg.text;
                     sel.text_ready = true;
+                    sel.entities = detect_entities(&sel.text);
                     if sel.auto_classify && !sel.text.is_empty() {
                         sel.mode = SelectionMode::Text;
                     }
+                    st.layout_selection_panels();
                     st.invalidate_all();
                 }
             }
@@ -1726,12 +2519,43 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         }
         WM_DESTROY => {
             unsafe {
+                let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), COPIED_CLOSE_TIMER_ID);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
             }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn scale_document(doc: &mut OcrDocument, factor: f64) {
+    for line in &mut doc.lines {
+        line.bounds = PixelBounds::new(
+            line.bounds.x * factor,
+            line.bounds.y * factor,
+            line.bounds.width * factor,
+            line.bounds.height * factor,
+        );
+        for word in &mut line.words {
+            word.bounds = PixelBounds::new(
+                word.bounds.x * factor,
+                word.bounds.y * factor,
+                word.bounds.width * factor,
+                word.bounds.height * factor,
+            );
+            if let Some(chars) = &mut word.characters {
+                for ch in chars {
+                    ch.bounds = PixelBounds::new(
+                        ch.bounds.x * factor,
+                        ch.bounds.y * factor,
+                        ch.bounds.width * factor,
+                        ch.bounds.height * factor,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1908,6 +2732,24 @@ fn lasso_bounds(pts: &[PointI], w: i32, h: i32) -> RectI {
 #[allow(dead_code)]
 fn _keep_imports(_: Option<PixelBounds>, _: Option<OcrWord>, _: Option<fn(HDC, i32, i32, i32, i32) -> i32>) {
     let _ = ExcludeClipRect;
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn resize_handles_and_move_clamp_within_canvas() {
+        let orig = RectI::new(100, 100, 200, 120);
+        let se = apply_resize(orig, ResizeHandle::Se, PointI::new(300, 220), PointI::new(350, 260), 1920, 1080);
+        assert_eq!(se, RectI::new(100, 100, 250, 160));
+
+        let nw = apply_resize(orig, ResizeHandle::Nw, PointI::new(100, 100), PointI::new(80, 70), 1920, 1080);
+        assert_eq!(nw, RectI::new(80, 70, 220, 150));
+
+        let moved = apply_resize(orig, ResizeHandle::Move, PointI::new(150, 150), PointI::new(50, 50), 1920, 1080);
+        assert_eq!(moved, RectI::new(0, 0, 200, 120));
+    }
 }
 
 #[cfg(test)]

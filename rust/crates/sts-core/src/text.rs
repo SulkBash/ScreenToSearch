@@ -13,6 +13,70 @@ pub fn contains_cjk(text: &str) -> bool {
     text.chars().any(is_cjk)
 }
 
+pub fn is_rtl(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{05FF}' // Hebrew
+            | '\u{0600}'..='\u{06FF}' // Arabic
+            | '\u{0700}'..='\u{074F}' // Syriac
+            | '\u{0750}'..='\u{077F}' // Arabic Supplement
+            | '\u{0780}'..='\u{07BF}' // Thaana
+            | '\u{08A0}'..='\u{08FF}' // Arabic Extended-A
+            | '\u{FB50}'..='\u{FDFF}' // Arabic Presentation Forms-A
+            | '\u{FE70}'..='\u{FEFF}' // Arabic Presentation Forms-B
+    )
+}
+
+pub fn contains_rtl(text: &str) -> bool {
+    text.chars().any(is_rtl)
+}
+
+/// Returns true only when strong RTL script letters clearly dominate strong LTR letters.
+pub fn is_predominantly_rtl<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut rtl = 0usize;
+    let mut ltr = 0usize;
+    for t in texts {
+        for c in t.chars() {
+            if is_rtl(c) {
+                rtl += 1;
+            } else if c.is_alphabetic() {
+                ltr += 1;
+            }
+        }
+    }
+    rtl > 0 && rtl >= ltr
+}
+
+fn is_ltr_or_numeric_token(text: &str) -> bool {
+    if contains_rtl(text) {
+        return false;
+    }
+    text.chars().any(|c| c.is_alphanumeric())
+}
+
+/// Orders visual tokens `(text, visual_center_x)` in logical RTL reading order:
+/// right-to-left overall, while preserving left-to-right order inside contiguous
+/// embedded LTR/numeric runs (e.g. English phrases or dates inside an Arabic sentence).
+pub fn order_rtl_visual_indices(items: &[(&str, f64)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[b].1.total_cmp(&items[a].1));
+    let mut i = 0;
+    while i < order.len() {
+        if is_ltr_or_numeric_token(items[order[i]].0) {
+            let start = i;
+            while i < order.len() && is_ltr_or_numeric_token(items[order[i]].0) {
+                i += 1;
+            }
+            if i - start > 1 {
+                order[start..i].reverse();
+            }
+        } else {
+            i += 1;
+        }
+    }
+    order
+}
+
 pub fn join_words<'a>(words: impl IntoIterator<Item = &'a OcrWord>) -> String {
     let mut out = String::new();
     let mut prev: Option<&OcrWord> = None;
@@ -114,4 +178,23 @@ fn missing_punctuation_space(left: &OcrWord, right: &OcrWord) -> bool {
     }
     let gap = right.bounds.x - (left.bounds.x + left.bounds.width);
     gap >= (left.bounds.height.min(right.bounds.height) * 0.12).max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_detection_and_bidi_reordering() {
+        assert!(!is_predominantly_rtl(["Hello", "World", "2026"]));
+        assert!(!is_predominantly_rtl(["English", "and", "中文"]));
+        assert!(is_predominantly_rtl(["مرحبا", "بالعالم"]));
+        assert!(is_predominantly_rtl(["שלום", "עולם"]));
+
+        // Visual left-to-right on screen: ["عالم"(10), "Hello"(80), "World"(150), "مرحبا"(230)]
+        let visual = [("عالم", 10.0), ("Hello", 80.0), ("World", 150.0), ("مرحبا", 230.0)];
+        let logical = order_rtl_visual_indices(&visual);
+        let words: Vec<&str> = logical.iter().map(|&i| visual[i].0).collect();
+        assert_eq!(words, vec!["مرحبا", "Hello", "World", "عالم"]);
+    }
 }

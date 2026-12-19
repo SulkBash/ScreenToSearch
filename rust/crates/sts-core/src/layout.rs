@@ -20,7 +20,57 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
         return Vec::new();
     }
 
-    let mut order: Vec<usize> = (0..hits.len()).collect();
+    // Detect genuinely vertical lines (e.g. vertical CJK columns) so their words stay grouped
+    // vertically top-to-bottom instead of being split across horizontal rows.
+    let mut by_line: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (i, h) in hits.iter().enumerate() {
+        by_line.entry(h.line_index).or_default().push(i);
+    }
+
+    let mut vertical_hit_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut vertical_groups: Vec<TextGroup> = Vec::new();
+    for indices in by_line.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut bounds = RectI::default();
+        let mut min_cx = f64::INFINITY;
+        let mut max_cx = f64::NEG_INFINITY;
+        let mut min_cy = f64::INFINITY;
+        let mut max_cy = f64::NEG_INFINITY;
+        for &wi in indices {
+            let b = word_box(&hits[wi].word);
+            bounds = bounds.union(b);
+            let cx = b.left() as f64 + b.width as f64 * 0.5;
+            let cy = center_y(b);
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cy = min_cy.min(cy);
+            max_cy = max_cy.max(cy);
+        }
+        if (bounds.height as f64) > (bounds.width as f64) * 1.5
+            && (max_cy - min_cy) > (max_cx - min_cx) * 1.3
+        {
+            let mut word_indices = indices.clone();
+            word_indices.sort_by(|&a, &b| {
+                center_y(word_box(&hits[a].word))
+                    .total_cmp(&center_y(word_box(&hits[b].word)))
+            });
+            for &wi in &word_indices {
+                vertical_hit_set.insert(wi);
+            }
+            let joined = text::join_words(word_indices.iter().map(|&wi| &hits[wi].word));
+            vertical_groups.push(TextGroup {
+                word_indices,
+                bounds,
+                text: joined,
+            });
+        }
+    }
+
+    let mut order: Vec<usize> = (0..hits.len())
+        .filter(|i| !vertical_hit_set.contains(i))
+        .collect();
     order.sort_by(|&a, &b| {
         center_y(word_box(&hits[a].word))
             .partial_cmp(&center_y(word_box(&hits[b].word)))
@@ -38,8 +88,11 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
     }
 
     let mut segments: Vec<Segment> = Vec::new();
+    let mut row_rtl_flags: Vec<bool> = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter_mut().enumerate() {
         row.sort_by_key(|&i| word_box(&hits[i].word).left());
+        let is_rtl_row = text::is_predominantly_rtl(row.iter().map(|&i| hits[i].word.text.as_str()));
+        row_rtl_flags.push(is_rtl_row);
         let mut current: Option<usize> = None;
         for &idx in row.iter() {
             let b = word_box(&hits[idx].word);
@@ -60,6 +113,22 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
                 segments[seg_i].bounds = segments[seg_i].bounds.union(b);
                 segments[seg_i].words.push(idx);
             }
+        }
+    }
+
+    // Reorder words inside RTL segments into logical RTL reading order (preserving embedded LTR runs).
+    for seg in &mut segments {
+        if row_rtl_flags.get(seg.row).copied().unwrap_or(false) && seg.words.len() > 1 {
+            let visual: Vec<(&str, f64)> = seg
+                .words
+                .iter()
+                .map(|&wi| {
+                    let b = &hits[wi].word.bounds;
+                    (hits[wi].word.text.as_str(), b.x + b.width * 0.5)
+                })
+                .collect();
+            let perm = text::order_rtl_visual_indices(&visual);
+            seg.words = perm.into_iter().map(|p| seg.words[p]).collect();
         }
     }
 
@@ -97,7 +166,17 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
     let mut result: Vec<TextGroup> = grouped
         .into_values()
         .map(|mut seg_indices| {
-            seg_indices.sort_by_key(|&i| (segments[i].row, segments[i].bounds.left()));
+            seg_indices.sort_by(|&a, &b| {
+                let ra = segments[a].row;
+                let rb = segments[b].row;
+                if ra != rb {
+                    ra.cmp(&rb)
+                } else if row_rtl_flags.get(ra).copied().unwrap_or(false) {
+                    segments[b].bounds.right().cmp(&segments[a].bounds.right())
+                } else {
+                    segments[a].bounds.left().cmp(&segments[b].bounds.left())
+                }
+            });
             let mut word_indices = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut bounds = RectI::default();
@@ -110,7 +189,16 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
                         word_indices.push(wi);
                     }
                 }
-                part_strings.push(text::join_words(seg.words.iter().map(|&wi| &hits[wi].word)));
+                let seg_text = if row_rtl_flags.get(seg.row).copied().unwrap_or(false) {
+                    seg.words
+                        .iter()
+                        .map(|&wi| hits[wi].word.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    text::join_words(seg.words.iter().map(|&wi| &hits[wi].word))
+                };
+                part_strings.push(seg_text);
             }
             let joined = text::join_parts(part_strings.iter().map(String::as_str));
             TextGroup {
@@ -122,6 +210,25 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
         .collect();
 
     result.sort_by_key(|g| (g.bounds.top(), g.bounds.left()));
+
+    if !vertical_groups.is_empty() {
+        let any_cjk = vertical_groups.iter().any(|g| text::contains_cjk(&g.text));
+        vertical_groups.sort_by(|a, b| {
+            let overlap = (a.bounds.bottom().min(b.bounds.bottom()) - a.bounds.top().max(b.bounds.top())).max(0);
+            let min_h = a.bounds.height.min(b.bounds.height).max(1);
+            if overlap * 100 >= min_h * 35 {
+                if any_cjk {
+                    b.bounds.right().cmp(&a.bounds.right())
+                } else {
+                    a.bounds.left().cmp(&b.bounds.left())
+                }
+            } else {
+                a.bounds.top().cmp(&b.bounds.top())
+            }
+        });
+        result.extend(vertical_groups);
+    }
+
     result
 }
 
@@ -182,4 +289,108 @@ fn union(parent: &mut [usize], a: usize, b: usize) {
     let ra = root(parent, a);
     let rb = root(parent, b);
     parent[rb] = ra;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{OcrDocument, OcrLine, PixelBounds};
+    use crate::selection::flatten;
+
+    fn mk_word(text: &str, x: f64, y: f64, w: f64, h: f64) -> OcrWord {
+        OcrWord {
+            text: text.into(),
+            bounds: PixelBounds::new(x, y, w, h),
+            space_before: None,
+            characters: None,
+        }
+    }
+
+    #[test]
+    fn groups_rtl_arabic_and_bidi_in_logical_order() {
+        // Visual screen layout left-to-right: "العالم"(10) "2026"(90) "مرحبا"(150)
+        let doc = OcrDocument {
+            text: String::new(),
+            lines: vec![OcrLine {
+                text: String::new(),
+                bounds: PixelBounds::new(10.0, 20.0, 200.0, 22.0),
+                words: vec![
+                    mk_word("العالم", 10.0, 20.0, 60.0, 22.0),
+                    mk_word("2026", 80.0, 20.0, 50.0, 22.0),
+                    mk_word("مرحبا", 140.0, 20.0, 65.0, 22.0),
+                ],
+            }],
+        };
+        let hits = flatten(&doc);
+        let groups = build_text_groups(&hits);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].text, "مرحبا 2026 العالم");
+    }
+
+    #[test]
+    fn groups_vertical_cjk_columns_right_to_left_without_scrambling() {
+        // Two side-by-side vertical Japanese columns:
+        // Left column (second in reading order): 世(100,10) 界(100,36) へ(100,62)
+        // Right column (first in reading order): こ(150,10) ん(150,36) に(150,62)
+        let doc = OcrDocument {
+            text: String::new(),
+            lines: vec![
+                OcrLine {
+                    text: "世界へ".into(),
+                    bounds: PixelBounds::new(100.0, 10.0, 22.0, 74.0),
+                    words: vec![
+                        mk_word("世", 100.0, 10.0, 22.0, 22.0),
+                        mk_word("界", 100.0, 36.0, 22.0, 22.0),
+                        mk_word("へ", 100.0, 62.0, 22.0, 22.0),
+                    ],
+                },
+                OcrLine {
+                    text: "こんに".into(),
+                    bounds: PixelBounds::new(150.0, 10.0, 22.0, 74.0),
+                    words: vec![
+                        mk_word("こ", 150.0, 10.0, 22.0, 22.0),
+                        mk_word("ん", 150.0, 36.0, 22.0, 22.0),
+                        mk_word("に", 150.0, 62.0, 22.0, 22.0),
+                    ],
+                },
+            ],
+        };
+        let hits = flatten(&doc);
+        let groups = build_text_groups(&hits);
+        assert_eq!(groups.len(), 2);
+        // Right column comes first for vertical CJK
+        assert_eq!(groups[0].text, "こんに");
+        assert_eq!(groups[1].text, "世界へ");
+    }
+
+    #[test]
+    fn preserves_ltr_wrapped_desktop_icon_labels() {
+        let doc = OcrDocument {
+            text: String::new(),
+            lines: vec![
+                OcrLine {
+                    text: "Bambu Slime Rancher".into(),
+                    bounds: PixelBounds::new(145.0, 130.0, 197.0, 20.0),
+                    words: vec![
+                        mk_word("Bambu", 145.0, 130.0, 58.0, 20.0),
+                        mk_word("Slime", 232.0, 130.0, 45.0, 20.0),
+                        mk_word("Rancher", 282.0, 130.0, 60.0, 20.0),
+                    ],
+                },
+                OcrLine {
+                    text: "Studio 2".into(),
+                    bounds: PixelBounds::new(146.0, 157.0, 147.0, 20.0),
+                    words: vec![
+                        mk_word("Studio", 146.0, 157.0, 57.0, 20.0),
+                        mk_word("2", 281.0, 157.0, 12.0, 20.0),
+                    ],
+                },
+            ],
+        };
+        let hits = flatten(&doc);
+        let groups = build_text_groups(&hits);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].text, "Bambu Studio");
+        assert_eq!(groups[1].text, "Slime Rancher 2");
+    }
 }

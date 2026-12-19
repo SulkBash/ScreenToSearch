@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod d2d;
+mod history;
 mod hooks;
 mod overlay;
+mod pin;
 mod selftest;
 mod settings_ui;
 mod tray;
+mod updater;
 mod win_util;
 mod worker;
 

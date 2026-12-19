@@ -1,0 +1,40 @@
+app-id: org.screentosearch.ScreenToSearch
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: screen-to-search
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: screen-to-search
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/share/screen-to-search
+      - cp -r linux/* /app/share/screen-to-search/
+      - cp -r models /app/share/screen-to-search/
+      - install -Dm644 linux/icon.svg /app/share/icons/hicolor/scalable/apps/org.screentosearch.ScreenToSearch.svg
+      - |
+        cat <<'EOF' > /app/bin/screen-to-search
+        #!/bin/sh
+        exec python3 /app/share/screen-to-search/screen_to_search.py "$@"
+        EOF
+      - chmod 755 /app/bin/screen-to-search
+      - |
+        cat <<'EOF' > /app/share/applications/org.screentosearch.ScreenToSearch.desktop
+        [Desktop Entry]
+        Type=Application
+        Name=Screen to Search
+        Comment=Freeze your screen to select text, copy cutouts, pick colors, or scan barcodes
+        Exec=screen-to-search
+        Icon=org.screentosearch.ScreenToSearch
+        Terminal=false
+        Categories=Utility;Graphics;
+        EOF
+    sources:
+      - type: dir
+        path: ../..

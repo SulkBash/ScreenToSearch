@@ -892,6 +892,28 @@ fn same_row(a: PixelBounds, b: PixelBounds) -> bool {
     overlap >= a.height.min(b.height) * 0.45 && center_dist <= a.height.max(b.height) * 0.7
 }
 
+fn is_vertical_line(line: &OcrLine) -> bool {
+    if line.words.len() < 2 {
+        return false;
+    }
+    if line.bounds.height <= line.bounds.width * 1.5 {
+        return false;
+    }
+    let mut min_cx = f64::INFINITY;
+    let mut max_cx = f64::NEG_INFINITY;
+    let mut min_cy = f64::INFINITY;
+    let mut max_cy = f64::NEG_INFINITY;
+    for w in &line.words {
+        let cx = w.bounds.x + w.bounds.width * 0.5;
+        let cy = w.bounds.y + w.bounds.height * 0.5;
+        min_cx = min_cx.min(cx);
+        max_cx = max_cx.max(cx);
+        min_cy = min_cy.min(cy);
+        max_cy = max_cy.max(cy);
+    }
+    (max_cy - min_cy) > (max_cx - min_cx) * 1.3
+}
+
 fn build_document(blocks: &[TextBlock]) -> OcrDocument {
     let mut lines: Vec<OcrLine> = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -943,13 +965,29 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
         });
     }
 
-    lines.sort_by(|a, b| {
+    // Separate genuinely vertical text columns from horizontal rows so vertical CJK columns
+    // are never scrambled together horizontally.
+    let mut vertical_lines: Vec<OcrLine> = Vec::new();
+    let mut horiz_lines: Vec<OcrLine> = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if is_vertical_line(&line) {
+            line.words.sort_by(|a, b| {
+                (a.bounds.y + a.bounds.height * 0.5).total_cmp(&(b.bounds.y + b.bounds.height * 0.5))
+            });
+            line.text = text::join_words(line.words.iter());
+            vertical_lines.push(line);
+        } else {
+            horiz_lines.push(line);
+        }
+    }
+
+    horiz_lines.sort_by(|a, b| {
         (a.bounds.y + a.bounds.height * 0.5)
             .total_cmp(&(b.bounds.y + b.bounds.height * 0.5))
     });
 
     let mut rows: Vec<Vec<OcrLine>> = Vec::new();
-    for line in lines {
+    for line in horiz_lines {
         if let Some(row) = rows.iter_mut().find(|r| same_row(r[0].bounds, line.bounds)) {
             row.push(line);
         } else {
@@ -969,19 +1007,46 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
                         .map(|(idx, w)| (w, idx == 0))
                 })
                 .collect();
-            parts.sort_by(|a, b| a.0.bounds.x.total_cmp(&b.0.bounds.x));
+
+            let row_is_rtl = text::is_predominantly_rtl(parts.iter().map(|(w, _)| w.text.as_str()));
+            if row_is_rtl {
+                let visual: Vec<(&str, f64)> = parts
+                    .iter()
+                    .map(|(w, _)| (w.text.as_str(), w.bounds.x + w.bounds.width * 0.5))
+                    .collect();
+                let order = text::order_rtl_visual_indices(&visual);
+                let mut reordered = Vec::with_capacity(parts.len());
+                let mut slots: Vec<Option<(OcrWord, bool)>> = parts.into_iter().map(Some).collect();
+                for idx in order {
+                    if let Some(item) = slots[idx].take() {
+                        reordered.push(item);
+                    }
+                }
+                parts = reordered;
+            } else {
+                parts.sort_by(|a, b| a.0.bounds.x.total_cmp(&b.0.bounds.x));
+            }
 
             let mut words: Vec<OcrWord> = Vec::with_capacity(parts.len());
             for (mut word, first_in_block) in parts {
-                if first_in_block && !words.is_empty() {
+                if !words.is_empty() && (first_in_block || row_is_rtl) {
                     let prev = &words[words.len() - 1];
-                    let gap = word.bounds.x - prev.bounds.right();
+                    let gap = if row_is_rtl {
+                        (prev.bounds.x - word.bounds.right())
+                            .max(word.bounds.x - prev.bounds.right())
+                    } else {
+                        word.bounds.x - prev.bounds.right()
+                    };
                     let threshold = (prev.bounds.height.min(word.bounds.height) * 0.15).max(2.0);
                     let separate_latin = prev.text.len() > 1
                         && word.text.len() > 1
                         && prev.text.bytes().all(|b| b.is_ascii_alphabetic())
                         && word.text.bytes().all(|b| b.is_ascii_alphabetic());
-                    word.space_before = Some(separate_latin || gap >= threshold);
+                    if row_is_rtl {
+                        word.space_before = Some(true);
+                    } else {
+                        word.space_before = Some(separate_latin || gap >= threshold);
+                    }
                 }
                 words.push(word);
             }
@@ -998,7 +1063,29 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
         })
         .collect();
 
-    merged.sort_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y));
+    if !vertical_lines.is_empty() {
+        // Order side-by-side vertical CJK columns right-to-left (traditional vertical reading order);
+        // non-CJK vertical lines order left-to-right.
+        let any_cjk = vertical_lines.iter().any(|l| text::contains_cjk(&l.text));
+        vertical_lines.sort_by(|a, b| {
+            let y_overlap = (a.bounds.bottom().min(b.bounds.bottom()) - a.bounds.y.max(b.bounds.y)).max(0.0);
+            let min_h = a.bounds.height.min(b.bounds.height).max(1.0);
+            if y_overlap / min_h >= 0.35 {
+                if any_cjk {
+                    b.bounds.x.total_cmp(&a.bounds.x)
+                } else {
+                    a.bounds.x.total_cmp(&b.bounds.x)
+                }
+            } else {
+                a.bounds.y.total_cmp(&b.bounds.y)
+            }
+        });
+        merged.extend(vertical_lines);
+    }
+
+    if merged.iter().all(|l| !is_vertical_line(l)) {
+        merged.sort_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y));
+    }
     let full_text = merged
         .iter()
         .map(|l| l.text.as_str())

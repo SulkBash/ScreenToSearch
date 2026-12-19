@@ -1,0 +1,29 @@
+{
+    "version": "1.0.0",
+    "description": "Hold a shortcut key to freeze your screen, select text with local PP-OCRv6, copy cutouts, pick colors, or scan barcodes and QR codes.",
+    "homepage": "https://github.com/SulkBash/ScreenToSearch",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/SulkBash/ScreenToSearch/releases/download/v1.0.0/ScreenToSearch-win-x64.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE"
+        }
+    },
+    "shortcuts": [
+        [
+            "ScreenToSearch.exe",
+            "Screen to Search"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/SulkBash/ScreenToSearch/releases/download/v$version/ScreenToSearch-win-x64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

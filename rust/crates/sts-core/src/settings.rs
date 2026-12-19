@@ -22,6 +22,10 @@ impl Default for ShortcutBinding {
     }
 }
 
+pub const VK_MBUTTON_CODE: u32 = 0x04;
+pub const VK_XBUTTON1_CODE: u32 = 0x05;
+pub const VK_XBUTTON2_CODE: u32 = 0x06;
+
 impl ShortcutBinding {
     pub const DISABLED: Self = Self { key: 0, modifiers: MOD_NONE };
 
@@ -29,12 +33,16 @@ impl ShortcutBinding {
         self.key != 0
     }
 
+    pub fn is_mouse_button(self) -> bool {
+        matches!(self.key, VK_MBUTTON_CODE | VK_XBUTTON1_CODE | VK_XBUTTON2_CODE)
+    }
+
     pub fn is_valid(self) -> bool {
         self.key <= 0xFE
             && (self.modifiers & !(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WINDOWS)) == 0
             && !matches!(
                 self.key,
-                0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
+                0x01 | 0x02 | 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
             )
     }
 
@@ -56,6 +64,9 @@ impl ShortcutBinding {
             parts.push("Win".into());
         }
         let key_name = match self.key {
+            VK_MBUTTON_CODE => "Middle Click".to_string(),
+            VK_XBUTTON1_CODE => "Mouse 4".to_string(),
+            VK_XBUTTON2_CODE => "Mouse 5".to_string(),
             0x14 => "Caps Lock".to_string(),
             0x2D => "Insert".to_string(),
             0x91 => "Scroll Lock".to_string(),
@@ -87,6 +98,16 @@ pub struct AppSettings {
     pub launch_at_sign_in: bool,
     #[serde(default)]
     pub hardware_acceleration: bool,
+    #[serde(default = "default_true")]
+    pub pause_in_fullscreen: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub quick_copy_on_release: bool,
+    #[serde(default = "default_true")]
+    pub save_history: bool,
+    #[serde(default = "default_true")]
+    pub first_run_completed: bool,
 }
 
 fn default_lang() -> String {
@@ -97,6 +118,9 @@ fn default_engine() -> String {
 }
 fn default_hold() -> i32 {
     350
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -109,6 +133,11 @@ impl Default for AppSettings {
             hold_milliseconds: default_hold(),
             launch_at_sign_in: false,
             hardware_acceleration: false,
+            pause_in_fullscreen: true,
+            excluded_apps: Vec::new(),
+            quick_copy_on_release: false,
+            save_history: true,
+            first_run_completed: false,
         }
     }
 }
@@ -139,8 +168,22 @@ impl AppSettings {
         if !settings.shortcut.is_valid() {
             settings.shortcut = ShortcutBinding::DISABLED;
         }
-        settings.hold_milliseconds = settings.hold_milliseconds.clamp(200, 1000);
+        settings.hold_milliseconds = settings.hold_milliseconds.clamp(0, 1000);
+        settings.excluded_apps.retain(|s| !s.trim().is_empty());
         settings
+    }
+
+    pub fn is_app_excluded(&self, process_name: &str) -> bool {
+        let needle = process_name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        let stem = needle.strip_suffix(".exe").unwrap_or(&needle);
+        self.excluded_apps.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            let e_stem = e.strip_suffix(".exe").unwrap_or(&e);
+            !e.is_empty() && (e == needle || e_stem == stem)
+        })
     }
 
     pub fn save(&self) {
@@ -215,4 +258,35 @@ pub fn get_web_link(text: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backwards_compatible_settings_deserialization_and_mouse_shortcuts() {
+        let old_json = r#"{"Language":"ja","SearchEngine":"duckduckgo","Shortcut":{"Key":20,"Modifiers":0},"HoldMilliseconds":350,"LaunchAtSignIn":true,"HardwareAcceleration":false}"#;
+        let parsed: AppSettings = serde_json::from_str(old_json).unwrap();
+        assert_eq!(parsed.language, "ja");
+        assert_eq!(parsed.search_engine, "duckduckgo");
+        assert!(parsed.pause_in_fullscreen);
+        assert!(parsed.save_history);
+        assert!(!parsed.quick_copy_on_release);
+        // Existing users upgrading from v0.9.1 should not be treated as first-run
+        assert!(parsed.first_run_completed);
+
+        // Fresh default settings DO show first-run onboarding
+        assert!(!AppSettings::default().first_run_completed);
+
+        let mid = ShortcutBinding { key: VK_MBUTTON_CODE, modifiers: MOD_NONE };
+        assert!(mid.is_valid());
+        assert!(mid.is_mouse_button());
+        assert_eq!(mid.display_name(), "Middle Click");
+
+        let m4 = ShortcutBinding { key: VK_XBUTTON1_CODE, modifiers: MOD_CONTROL };
+        assert!(m4.is_valid());
+        assert!(m4.is_mouse_button());
+        assert_eq!(m4.display_name(), "Ctrl + Mouse 4");
+    }
 }

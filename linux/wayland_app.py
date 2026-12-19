@@ -23,7 +23,7 @@ from screen_to_search import (APP_ID, SEARCH_URLS, autostart_path, copy_data, lo
 from desktop_backends import (ExternalShortcut, X11Shortcut, capture_fullscreen,
                               runtime_paths, send_command)
 from v6_ocr import recognize_text, recognize_words
-from qr_codes import QrCode, find_qr_codes, web_link
+from qr_codes import QrCode, detect_entities, find_qr_codes, parse_code_payload, web_link
 from word_selection import (WordIndex, bounds_for_indices, character_at, character_range_words,
                             monitor_crops, move_character, text_for_character_range, text_for_indices)
 
@@ -182,6 +182,8 @@ class CaptureOverlay(Gtk.Window):
         self.qr_codes = []
         self.selected_qr = None
         self.hover_qr = None
+        self.entities = {"url": None, "email": None, "color": None}
+        self.cursor_point = None
         self.rect = None
         self.polygon = None
         self.drawing = []
@@ -208,11 +210,25 @@ class CaptureOverlay(Gtk.Window):
         styles = Gtk.CssProvider()
         styles.load_from_data(b"""
             .sts-toolbar, .sts-actions, .sts-status {
-                background: rgba(18, 24, 33, 0.92);
-                border-radius: 8px;
+                background: rgba(18, 24, 36, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 10px;
                 padding: 6px;
             }
-            .sts-status { color: white; padding: 9px 14px; }
+            .sts-toolbar button, .sts-actions button {
+                background: rgba(44, 60, 94, 0.88);
+                color: #eef4fc;
+                border: 1px solid rgba(90, 118, 170, 0.65);
+                border-radius: 7px;
+                padding: 4px 10px;
+            }
+            .sts-toolbar button.sts-active {
+                background: rgba(67, 118, 212, 0.96);
+                border-color: rgba(124, 172, 248, 0.95);
+                color: #ffffff;
+            }
+            .sts-badge { color: #82d4ff; font-weight: 600; font-size: 11px; }
+            .sts-status { color: #e8f0fc; padding: 8px 14px; }
         """)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), styles,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -234,12 +250,19 @@ class CaptureOverlay(Gtk.Window):
         toolbar.set_margin_start(14)
         toolbar.set_margin_top(14)
         toolbar.get_style_context().add_class("sts-toolbar")
-        for label, callback in (("Smart (A)", lambda: self.set_mode("smart")),
-                                ("Text (T)", lambda: self.set_mode("text")),
-                                ("Close", self.destroy)):
+        self.mode_buttons = {}
+        for mode_id, label in (("smart", "Smart (A)"), ("text", "Text (T)"),
+                               ("rectangle", "Rect (R)"), ("lasso", "Lasso (L)"),
+                               ("eyedropper", "Color (E)")):
             button = Gtk.Button(label=label)
-            button.connect("clicked", lambda _button, action=callback: action())
+            button.connect("clicked", lambda _button, m=mode_id: self.set_mode(m))
+            if mode_id == "smart":
+                button.get_style_context().add_class("sts-active")
             toolbar.pack_start(button, False, False, 0)
+            self.mode_buttons[mode_id] = button
+        close_btn = Gtk.Button(label="Close")
+        close_btn.connect("clicked", lambda *_: self.destroy())
+        toolbar.pack_start(close_btn, False, False, 0)
         overlay.add_overlay(toolbar)
         self.toolbar = toolbar
 
@@ -257,8 +280,10 @@ class CaptureOverlay(Gtk.Window):
         actions.set_margin_bottom(18)
         actions.get_style_context().add_class("sts-actions")
         self.action_buttons = {}
-        for label, kind in (("Copy text", "copy_text"), ("Copy image", "copy_image"),
-                            ("Search text", "search"), ("Translate", "translate")):
+        for label, kind in (("Open link", "open_entity_url"), ("Email", "send_entity_email"),
+                            ("#HEX", "copy_entity_color"), ("Copy text", "copy_text"),
+                            ("Copy image", "copy_image"), ("Save PNG", "save_image"),
+                            ("Search", "search"), ("Translate", "translate")):
             button = Gtk.Button(label=label)
             button.connect("clicked", lambda _button, action=kind: self.execute(action))
             actions.pack_start(button, False, False, 0)
@@ -271,9 +296,13 @@ class CaptureOverlay(Gtk.Window):
         self.qr_actions.set_valign(Gtk.Align.END)
         self.qr_actions.set_margin_bottom(18)
         self.qr_actions.get_style_context().add_class("sts-actions")
+        self.qr_badge = Gtk.Label(label="QR Code")
+        self.qr_badge.set_halign(Gtk.Align.START)
+        self.qr_badge.get_style_context().add_class("sts-badge")
+        self.qr_actions.pack_start(self.qr_badge, False, False, 0)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_size_request(376, 56)
+        scroll.set_size_request(390, 56)
         self.qr_preview = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.CHAR, accepts_tab=False)
         self.qr_preview.get_accessible().set_name("QR code contents")
         scroll.add(self.qr_preview)
@@ -281,10 +310,14 @@ class CaptureOverlay(Gtk.Window):
         buttons = Gtk.Box(spacing=6)
         self.open_qr_button = Gtk.Button(label="Open link")
         self.open_qr_button.connect("clicked", lambda *_: self.execute("open_link"))
+        self.wifi_pass_button = Gtk.Button(label="Copy password")
+        self.wifi_pass_button.connect("clicked", lambda *_: self.execute("copy_wifi_password"))
+        self.wifi_ssid_button = Gtk.Button(label="Copy SSID")
+        self.wifi_ssid_button.connect("clicked", lambda *_: self.execute("copy_wifi_ssid"))
         self.copy_qr_button = Gtk.Button(label="Copy contents")
         self.copy_qr_button.connect("clicked", lambda *_: self.execute("copy_qr"))
-        buttons.pack_start(self.open_qr_button, False, False, 0)
-        buttons.pack_start(self.copy_qr_button, False, False, 0)
+        for b in (self.open_qr_button, self.wifi_pass_button, self.wifi_ssid_button, self.copy_qr_button):
+            buttons.pack_start(b, False, False, 0)
         self.qr_actions.pack_start(buttons, False, False, 0)
         overlay.add_overlay(self.qr_actions)
         self.show_all()
@@ -375,7 +408,52 @@ class CaptureOverlay(Gtk.Window):
                 cr.set_source_rgb(*border)
                 cr.set_line_width(2 / self.scale)
                 cr.stroke()
+        if self.mode == "eyedropper" and getattr(self, "cursor_point", None) is not None:
+            cx, cy = self.cursor_point
+            rgb = self.sample_pixel(cx, cy)
+            if rgb is not None:
+                r, g, b = rgb
+                inv = 1.0 / self.scale
+                bw, bh = 152 * inv, 48 * inv
+                lx = cx + 18 * inv
+                ly = cy + 18 * inv
+                if lx + bw > self.pixbuf.get_width():
+                    lx = max(4, cx - bw - 18 * inv)
+                if ly + bh > self.pixbuf.get_height():
+                    ly = max(4, cy - bh - 18 * inv)
+                cr.set_source_rgba(0.07, 0.10, 0.15, 0.92)
+                cr.rectangle(lx, ly, bw, bh)
+                cr.fill_preserve()
+                cr.set_source_rgba(1, 1, 1, 0.25)
+                cr.set_line_width(1 * inv)
+                cr.stroke()
+                sw = 24 * inv
+                cr.set_source_rgb(r / 255.0, g / 255.0, b / 255.0)
+                cr.rectangle(lx + 10 * inv, ly + 12 * inv, sw, sw)
+                cr.fill_preserve()
+                cr.set_source_rgb(1, 1, 1)
+                cr.stroke()
+                cr.set_source_rgb(0.95, 0.97, 1.0)
+                cr.set_font_size(12 * inv)
+                cr.move_to(lx + 42 * inv, ly + 22 * inv)
+                cr.show_text(f"#{r:02X}{g:02X}{b:02X}")
+                cr.set_source_rgb(0.70, 0.78, 0.88)
+                cr.set_font_size(10 * inv)
+                cr.move_to(lx + 42 * inv, ly + 38 * inv)
+                cr.show_text(f"rgb({r}, {g}, {b})")
         return False
+
+    def sample_pixel(self, x, y):
+        w, h = self.pixbuf.get_width(), self.pixbuf.get_height()
+        px = max(0, min(w - 1, int(x)))
+        py = max(0, min(h - 1, int(y)))
+        n_ch = self.pixbuf.get_n_channels()
+        stride = self.pixbuf.get_rowstride()
+        pixels = self.pixbuf.get_pixels()
+        off = py * stride + px * n_ch
+        if off + 2 < len(pixels):
+            return pixels[off], pixels[off + 1], pixels[off + 2]
+        return None
 
     def word_at(self, x, y, extend=False):
         return self.word_index.word_at(x, y, extend)
@@ -387,9 +465,24 @@ class CaptureOverlay(Gtk.Window):
         return bounds_for_indices(self.words, self.selected)
 
     def on_press(self, _surface, event):
+        if event.button == 3:
+            if self.rect or self.selected or self.selected_qr:
+                self.clear()
+            else:
+                self.destroy()
+            return True
         if event.button != 1:
             return False
         x, y = self.image_point(event.x, event.y)
+        if self.mode == "eyedropper":
+            rgb = self.sample_pixel(x, y)
+            if rgb is not None:
+                r, g, b = rgb
+                shift = bool(getattr(event, "state", 0) & Gdk.ModifierType.SHIFT_MASK)
+                val = f"rgb({r}, {g}, {b})" if shift else f"#{r:02X}{g:02X}{b:02X}"
+                copy_data(val.encode("utf-8"), "text/plain;charset=utf-8")
+                self.destroy()
+            return True
         self.before_drag = self.snapshot()
         self.start_word = self.word_at(x, y) if self.mode in ("smart", "text") else None
         self.start_character = character_at(self.words[self.start_word], x, y) if self.start_word is not None else 0
@@ -414,6 +507,10 @@ class CaptureOverlay(Gtk.Window):
 
     def on_motion(self, _surface, event):
         if self.start_point is None or not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            if self.mode == "eyedropper":
+                self.cursor_point = self.image_point(event.x, event.y)
+                self.surface.queue_draw()
+                return True
             if self.qr_codes:
                 code = self.qr_at(*self.image_point(event.x, event.y))
                 if code != self.hover_qr:
@@ -528,10 +625,27 @@ class CaptureOverlay(Gtk.Window):
         if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_z, Gdk.KEY_Z):
             self.undo()
             return True
+        key_c = (getattr(Gdk, "KEY_c", None), getattr(Gdk, "KEY_C", None))
+        key_s = (getattr(Gdk, "KEY_s", None), getattr(Gdk, "KEY_S", None))
+        if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in key_c:
+            if self.selected_qr is not None:
+                self.execute("copy_qr")
+            elif self.selection_text.strip():
+                self.execute("copy_text")
+            elif self.rect or self.selected:
+                self.execute("copy_image")
+            return True
+        if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval in key_s:
+            if self.rect or self.selected:
+                self.execute("save_image")
+            return True
         if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
             self.clear()
             return True
         modes = {Gdk.KEY_a: "smart", Gdk.KEY_t: "text", Gdk.KEY_r: "rectangle", Gdk.KEY_l: "lasso"}
+        key_e = getattr(Gdk, "KEY_e", None)
+        if key_e is not None:
+            modes[key_e] = "eyedropper"
         if event.keyval in modes:
             self.set_mode(modes[event.keyval])
             return True
@@ -667,14 +781,38 @@ class CaptureOverlay(Gtk.Window):
         self.toolbar.set_margin_bottom(14 if vertical == Gtk.Align.END else 0)
 
     def update_actions(self):
+        self.entities = detect_entities(self.selection_text) if self.selected_qr is None else {"url": None, "email": None, "color": None}
         for kind, button in self.action_buttons.items():
-            button.set_sensitive(kind == "copy_image" or bool(self.selection_text.strip()))
+            if kind == "open_entity_url":
+                button.set_visible(self.entities["url"] is not None)
+                button.set_sensitive(self.entities["url"] is not None)
+            elif kind == "send_entity_email":
+                button.set_visible(self.entities["email"] is not None)
+                button.set_sensitive(self.entities["email"] is not None)
+            elif kind == "copy_entity_color":
+                col = self.entities["color"]
+                button.set_visible(col is not None)
+                button.set_sensitive(col is not None)
+                if col is not None:
+                    button.set_label(col[3])
+            else:
+                button.set_sensitive(kind in ("copy_image", "save_image") or bool(self.selection_text.strip()))
         qr = self.selected_qr
         self.actions.set_visible(qr is None and bool(self.rect or self.selected))
         self.qr_actions.set_visible(qr is not None)
         if qr:
-            self.qr_preview.get_buffer().set_text(qr.text)
-            self.open_qr_button.set_visible(web_link(qr.text) is not None)
+            payload = parse_code_payload(qr.text, getattr(qr, "format", "QR Code"))
+            if hasattr(self, "qr_badge"):
+                self.qr_badge.set_text(payload["badge"])
+            self.qr_preview.get_buffer().set_text(payload["preview"])
+            has_open = payload.get("open_url") is not None
+            self.open_qr_button.set_visible(has_open)
+            if has_open and payload.get("open_label"):
+                self.open_qr_button.set_label(payload["open_label"])
+            if hasattr(self, "wifi_pass_button"):
+                self.wifi_pass_button.set_visible(payload["kind"] == "wifi" and bool(payload.get("password")))
+            if hasattr(self, "wifi_ssid_button"):
+                self.wifi_ssid_button.set_visible(payload["kind"] == "wifi")
 
     def set_mode(self, mode):
         self.mode = mode
@@ -682,15 +820,22 @@ class CaptureOverlay(Gtk.Window):
         self.focused_character = 0
         self.keyboard_anchor = None
         self.hover_qr = None
+        for mid, btn in getattr(self, "mode_buttons", {}).items():
+            ctx = btn.get_style_context()
+            if mid == mode:
+                ctx.add_class("sts-active")
+            else:
+                ctx.remove_class("sts-active")
         window = self.surface.get_window()
         if window is not None:
             window.set_cursor(None)
         self.position_toolbar()
-        self.status.set_text({"smart": "Click a highlighted QR code or press Q." if self.qr_codes
+        self.status.set_text({"smart": "Click a highlighted QR/barcode or press Q." if self.qr_codes
                               else "Smart: tap/sweep words or drag an area.",
                               "text": "Text: tap a character or drag across text.",
                               "rectangle": "Rectangle: drag around text or an image.",
-                              "lasso": "Lasso: draw around text or an image."}[mode])
+                              "lasso": "Lasso: draw around text or an image.",
+                              "eyedropper": "Color picker: click to copy #HEX (Shift+click for rgb)."}[mode])
         self.surface.queue_draw()
 
     def undo(self):
@@ -782,16 +927,53 @@ class CaptureOverlay(Gtk.Window):
     def execute(self, kind):
         try:
             if kind == "open_link":
-                url = web_link(self.selected_qr.text) if self.selected_qr else None
+                payload = parse_code_payload(self.selected_qr.text, getattr(self.selected_qr, "format", "QR Code")) if self.selected_qr else None
+                url = payload.get("open_url") if payload else None
                 if url is None:
-                    raise ValueError("No web link found in this QR code.")
+                    raise ValueError("No link found in this code.")
                 open_url(url)
+            elif kind == "copy_wifi_password":
+                payload = parse_code_payload(self.selected_qr.text) if self.selected_qr else {}
+                pw = payload.get("password", "")
+                if not pw:
+                    raise ValueError("No Wi-Fi password found.")
+                copy_data(pw.encode("utf-8"), "text/plain;charset=utf-8")
+            elif kind == "copy_wifi_ssid":
+                payload = parse_code_payload(self.selected_qr.text) if self.selected_qr else {}
+                ssid = payload.get("ssid", "")
+                if not ssid:
+                    raise ValueError("No Wi-Fi SSID found.")
+                copy_data(ssid.encode("utf-8"), "text/plain;charset=utf-8")
             elif kind == "copy_qr":
                 if self.selected_qr is None:
                     raise ValueError("Select a QR code first.")
                 copy_data(self.selected_qr.text.encode("utf-8"), "text/plain;charset=utf-8")
+            elif kind == "open_entity_url":
+                url = getattr(self, "entities", {}).get("url")
+                if url:
+                    open_url(url)
+            elif kind == "send_entity_email":
+                email = getattr(self, "entities", {}).get("email")
+                if email:
+                    open_url("mailto:" + email)
+            elif kind == "copy_entity_color":
+                col = getattr(self, "entities", {}).get("color")
+                if col:
+                    copy_data(col[3].encode("utf-8"), "text/plain;charset=utf-8")
             elif kind == "copy_image":
                 copy_data(self.crop_png(), "image/png")
+            elif kind == "save_image":
+                png = self.crop_png()
+                self.destroy()
+                dialog = Gtk.FileChooserDialog(
+                    title="Save Capture as PNG", action=Gtk.FileChooserAction.SAVE,
+                    buttons=(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK),
+                )
+                dialog.set_current_name(f"ScreenToSearch-{int(time.time())}.png")
+                if dialog.run() == Gtk.ResponseType.OK and dialog.get_filename():
+                    Path(dialog.get_filename()).write_bytes(png)
+                dialog.destroy()
+                return
             else:
                 value = self.selection_text
                 if not value:
@@ -858,9 +1040,9 @@ class WaylandHost:
             grid.attach(label, 0, row, 1, 1)
             grid.attach(widget, 1, row, 1, 1)
 
-        self.hold = Gtk.SpinButton.new_with_range(200, 1000, 50)
+        self.hold = Gtk.SpinButton.new_with_range(0, 1000, 50)
         self.hold.set_value(self.settings["hold_milliseconds"])
-        field(0, "Hold duration (ms)", self.hold)
+        field(0, "Hold duration (0 = Instant)", self.hold)
         field(1, "Text recognition", Gtk.Label(label="Automatic multilingual (PP-OCRv6)"))
         self.engine = Gtk.ComboBoxText()
         for name in SEARCH_URLS:
@@ -872,30 +1054,35 @@ class WaylandHost:
             self.target.append(code, name)
         self.target.set_active_id(self.settings["translation_language"])
         field(3, "Translate to", self.target)
-        self.shortcut_toggle = Gtk.CheckButton(label="Enable hold shortcut")
+        self.shortcut_toggle = Gtk.CheckButton(label="Enable global shortcut")
         self.shortcut_toggle.set_active(self.settings["shortcut_enabled"])
         self.shortcut_toggle.connect("toggled", self.toggle_shortcut)
         grid.attach(self.shortcut_toggle, 0, 4, 2, 1)
         configure = Gtk.Button(label="Change shortcut…")
         configure.connect("clicked", self.configure_shortcut)
         grid.attach(configure, 1, 5, 1, 1)
+        self._recording_x11 = False
         if not os.environ.get("WAYLAND_DISPLAY"):
-            self.x11_key = Gtk.ComboBoxText()
-            for key in ("F8", "F9", "F10"):
-                self.x11_key.append_text(key)
-            self.x11_key.set_active(("F8", "F9", "F10").index(self.settings["x11_shortcut"]))
-            self.x11_key.connect("changed", self.change_x11_shortcut)
-            grid.attach(self.x11_key, 1, 5, 1, 1)
+            self.x11_record_btn = Gtk.Button(label=f"Shortcut: {self.settings['x11_shortcut']} (click to change)")
+            self.x11_record_btn.connect("clicked", self.start_x11_record)
+            grid.attach(self.x11_record_btn, 1, 5, 1, 1)
+            self.window.connect("key-press-event", self.on_settings_key_press)
             configure.set_no_show_all(True)
             configure.hide()
         self.startup_toggle = Gtk.CheckButton(label="Start when I sign in")
         self.startup_toggle.set_active(self.settings["launch_at_sign_in"])
         self.startup_toggle.connect("toggled", self.toggle_autostart)
         grid.attach(self.startup_toggle, 0, 6, 2, 1)
+        self.quick_copy_toggle = Gtk.CheckButton(label="Quick-copy on drag release")
+        self.quick_copy_toggle.set_active(bool(self.settings.get("quick_copy_on_release", False)))
+        grid.attach(self.quick_copy_toggle, 0, 7, 2, 1)
         save = Gtk.Button(label="Save settings")
         save.connect("clicked", self.save)
         footer = Gtk.Box(spacing=8)
         footer.pack_start(save, False, False, 0)
+        updates_btn = Gtk.Button(label="Check for updates")
+        updates_btn.connect("clicked", self.check_for_updates)
+        footer.pack_start(updates_btn, False, False, 0)
         quit_button = Gtk.Button(label="Quit")
         quit_button.connect("clicked", lambda *_: self.quit())
         footer.pack_start(quit_button, False, False, 0)
@@ -942,8 +1129,62 @@ class WaylandHost:
     def save(self, *_):
         self.settings.update(hold_milliseconds=self.hold.get_value_as_int(),
                              search_engine=self.engine.get_active_text(),
-                             translation_language=self.target.get_active_id() or "en")
+                             translation_language=self.target.get_active_id() or "en",
+                             quick_copy_on_release=self.quick_copy_toggle.get_active())
         save_settings(self.settings)
+
+    def start_x11_record(self, *_):
+        self._recording_x11 = True
+        self.x11_record_btn.set_label("Press any key… (Esc cancels)")
+
+    def on_settings_key_press(self, _win, event):
+        if not self._recording_x11:
+            return False
+        self._recording_x11 = False
+        if event.keyval != Gdk.KEY_Escape:
+            key_name = Gdk.keyval_name(event.keyval)
+            if key_name:
+                if self.shortcut:
+                    self.shortcut.stop()
+                    self.shortcut = None
+                self.settings["x11_shortcut"] = key_name
+                save_settings(self.settings)
+                if self.settings["shortcut_enabled"]:
+                    self.start_shortcut()
+        self.x11_record_btn.set_label(f"Shortcut: {self.settings['x11_shortcut']} (click to change)")
+        return True
+
+    def check_for_updates(self, *_):
+        import json
+        import urllib.request
+
+        def worker():
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/SulkBash/ScreenToSearch/releases/latest",
+                    headers={"User-Agent": "ScreenToSearch-Linux", "Accept": "application/vnd.github+json"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                tag = data.get("tag_name", "")
+                html_url = data.get("html_url", "https://github.com/SulkBash/ScreenToSearch/releases/latest")
+                GLib.idle_add(self.show_update_dialog, tag, html_url)
+            except Exception as exc:
+                GLib.idle_add(self.error, f"Update check failed: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_update_dialog(self, tag, html_url):
+        dialog = Gtk.MessageDialog(
+            transient_for=self.window, flags=0,
+            message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"Latest release: {tag}",
+        )
+        dialog.format_secondary_text("Open the GitHub Releases page (with SHA256SUMS.txt) in your browser?")
+        if dialog.run() == Gtk.ResponseType.YES:
+            open_url(html_url)
+        dialog.destroy()
+        return False
 
     def start_shortcut(self):
         try:
@@ -1029,8 +1270,12 @@ class WaylandHost:
         dialog.destroy()
 
     def shortcut_pressed(self):
+        ms = int(self.settings["hold_milliseconds"])
+        if ms <= 0:
+            self.capture()
+            return
         if self.hold_timer is None:
-            self.hold_timer = GLib.timeout_add(int(self.settings["hold_milliseconds"]), self.held_long_enough)
+            self.hold_timer = GLib.timeout_add(ms, self.held_long_enough)
 
     def shortcut_released(self):
         if self.hold_timer is not None:

@@ -21,7 +21,7 @@ from v6_ocr import available as ocr_available, recognize_text
 
 DEFAULTS = {"search_engine": "google", "translation_language": "en",
             "hold_milliseconds": 350, "shortcut_enabled": True, "launch_at_sign_in": False,
-            "x11_shortcut": "F8"}
+            "x11_shortcut": "F8", "quick_copy_on_release": False}
 APP_ID = "org.screentosearch.ScreenToSearch"
 
 
@@ -55,16 +55,16 @@ def load_settings():
     if isinstance(saved, dict):
         for key in settings:
             if key == "hold_milliseconds":
-                if isinstance(saved.get(key), int) and 200 <= saved[key] <= 1000:
+                if isinstance(saved.get(key), int) and 0 <= saved[key] <= 1000:
                     settings[key] = saved[key]
-            elif key in ("shortcut_enabled", "launch_at_sign_in"):
+            elif key in ("shortcut_enabled", "launch_at_sign_in", "quick_copy_on_release"):
                 if isinstance(saved.get(key), bool):
                     settings[key] = saved[key]
             elif isinstance(saved.get(key), str) and saved[key].strip():
                 settings[key] = saved[key].strip()
     if settings["search_engine"] not in SEARCH_URLS:
         settings["search_engine"] = DEFAULTS["search_engine"]
-    if settings["x11_shortcut"] not in ("F8", "F9", "F10"):
+    if not settings["x11_shortcut"]:
         settings["x11_shortcut"] = "F8"
     return settings
 

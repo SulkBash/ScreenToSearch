@@ -1,3 +1,4 @@
+pub mod entities;
 pub mod layout;
 pub mod models;
 pub mod ocr;

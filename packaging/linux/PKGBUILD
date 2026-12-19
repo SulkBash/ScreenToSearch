@@ -1,0 +1,50 @@
+# Maintainer: SulkBash <https://github.com/SulkBash/ScreenToSearch>
+pkgname=screen-to-search-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Hold a shortcut key to freeze your screen, select text locally (PP-OCRv6), copy cutouts, pick colors, or scan barcodes"
+arch=('x86_64')
+url="https://github.com/SulkBash/ScreenToSearch"
+license=('MIT' 'Apache-2.0')
+depends=('python' 'python-gobject' 'python-cairo' 'gtk3')
+optdepends=(
+  'libayatana-appindicator: system tray icon support'
+  'wl-clipboard: Wayland clipboard support'
+  'xclip: X11 clipboard support'
+  'python-xlib: X11 global shortcut support'
+  'grim: Wayland capture fallback (Sway/wlroots)'
+  'maim: X11 screen capture fallback'
+)
+source=("${pkgname}-${pkgver}.zip::https://github.com/SulkBash/ScreenToSearch/releases/download/v${pkgver}/ScreenToSearch-linux.zip")
+sha256sums=('REPLACE_WITH_LINUX_ZIP_SHA256')
+
+package() {
+  install -dm755 "${pkgdir}/opt/screen-to-search"
+  cp -a "${srcdir}/linux/." "${pkgdir}/opt/screen-to-search/"
+  chmod 755 "${pkgdir}/opt/screen-to-search/OcrHelper/OcrHelper"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  cat > "${pkgdir}/usr/bin/screen-to-search" <<'EOF'
+#!/bin/sh
+exec python3 /opt/screen-to-search/screen_to_search.py "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/screen-to-search"
+
+  install -Dm644 "${srcdir}/linux/icon.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/org.screentosearch.ScreenToSearch.svg"
+
+  install -dm755 "${pkgdir}/usr/share/applications"
+  cat > "${pkgdir}/usr/share/applications/org.screentosearch.ScreenToSearch.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Screen to Search
+Comment=Freeze your screen to select text, copy cutouts, pick colors, or scan barcodes
+Exec=/usr/bin/screen-to-search
+Icon=org.screentosearch.ScreenToSearch
+Terminal=false
+Categories=Utility;Graphics;
+EOF
+
+  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/APACHE-2.0-LICENSE.txt" "${pkgdir}/usr/share/licenses/${pkgname}/APACHE-2.0-LICENSE.txt"
+}

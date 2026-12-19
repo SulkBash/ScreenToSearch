@@ -166,10 +166,52 @@ pub struct OcrDocument {
     pub lines: Vec<OcrLine>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BarcodeKind {
+    #[default]
+    QrCode,
+    DataMatrix,
+    Aztec,
+    Pdf417,
+    Ean13,
+    Ean8,
+    UpcA,
+    UpcE,
+    Code128,
+    Code39,
+    Code93,
+    Itf,
+    Codabar,
+    Other,
+}
+
+impl BarcodeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::QrCode => "QR Code",
+            Self::DataMatrix => "Data Matrix",
+            Self::Aztec => "Aztec",
+            Self::Pdf417 => "PDF417",
+            Self::Ean13 => "EAN-13",
+            Self::Ean8 => "EAN-8",
+            Self::UpcA => "UPC-A",
+            Self::UpcE => "UPC-E",
+            Self::Code128 => "Code 128",
+            Self::Code39 => "Code 39",
+            Self::Code93 => "Code 93",
+            Self::Itf => "ITF",
+            Self::Codabar => "Codabar",
+            Self::Other => "Barcode",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QrCodeTarget {
     pub bounds: RectI,
     pub text: String,
+    #[serde(default)]
+    pub format: BarcodeKind,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +234,17 @@ impl RawBgraImage {
             px.swap(0, 2);
         }
         Ok(Self { data, width, height, stride })
+    }
+
+    pub fn pixel_rgb(&self, x: i32, y: i32) -> Option<(u8, u8, u8)> {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return None;
+        }
+        let off = (y as usize) * self.stride + (x as usize) * 4;
+        if off + 3 >= self.data.len() {
+            return None;
+        }
+        Some((self.data[off + 2], self.data[off + 1], self.data[off]))
     }
 
     pub fn crop(&self, bounds: RectI, lasso: Option<&[PointI]>, white_outside: bool) -> Result<Self, String> {

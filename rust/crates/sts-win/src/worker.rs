@@ -405,6 +405,27 @@ pub fn shutdown_worker() {
     guard.worker = None;
 }
 
+/// Spawns the OCR worker process ahead of time on a background thread (e.g. while holding
+/// the activation shortcut) so cold-start latency is hidden behind the hold duration.
+pub fn prewarm_async() {
+    std::thread::spawn(|| {
+        let Ok(mut guard) = service().try_lock() else {
+            return;
+        };
+        if guard.worker.as_mut().is_some_and(|w| w.is_alive()) {
+            return;
+        }
+        if let Ok(client) = WorkerClient::spawn() {
+            guard.worker = Some(client);
+            guard.last_use = Instant::now();
+            guard.generation += 1;
+            let generation = guard.generation;
+            drop(guard);
+            schedule_idle_release(generation);
+        }
+    });
+}
+
 fn schedule_idle_release(generation: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(IDLE_TIMEOUT_SECS));

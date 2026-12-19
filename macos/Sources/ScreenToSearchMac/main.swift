@@ -3,24 +3,7 @@ import CoreGraphics
 import CoreImage
 import ScreenCaptureKit
 import ServiceManagement
-
-private struct ShortcutChoice {
-    let name: String
-    let code: Int64
-    let modifiers: CGEventFlags
-}
-private let shortcutKeys = [
-    ShortcutChoice(name: "Control+Option+Space", code: 49,
-                   modifiers: [.maskControl, .maskAlternate]),
-    ShortcutChoice(name: "F8", code: 100, modifiers: []),
-    ShortcutChoice(name: "F9", code: 101, modifiers: []),
-    ShortcutChoice(name: "F10", code: 109, modifiers: []),
-    ShortcutChoice(name: "Caps Lock", code: 57, modifiers: []),
-]
-private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"),
-    ("French", "fr"), ("German", "de"), ("Portuguese", "pt"), ("Italian", "it"),
-    ("Japanese", "ja"), ("Korean", "ko"), ("Chinese (Simplified)", "zh-CN"),
-    ("Arabic", "ar"), ("Hindi", "hi"), ("Russian", "ru")]
+import UniformTypeIdentifiers
 
 @MainActor final class MacHost: NSObject, NSApplicationDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -28,18 +11,20 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
     private var eventSource: CFRunLoopSource?
     private var holdTask: DispatchWorkItem?
     private var overlays: [CaptureOverlay] = []
+    private var settingsWindow: MacSettingsWindow?
     private var capturing = false
 
-    private var shortcut: ShortcutChoice {
-        let name = UserDefaults.standard.string(forKey: "shortcut") ?? shortcutKeys[0].name
-        return shortcutKeys.first(where: { $0.name == name }) ?? shortcutKeys[0]
-    }
+    private var shortcut: MacShortcut { MacShortcut.load() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         status.button?.title = "◎"
         buildMenu()
         installKeyboardTap()
+        if !UserDefaults.standard.bool(forKey: "firstRunCompleted") {
+            UserDefaults.standard.set(true, forKey: "firstRunCompleted")
+            openSettingsWindow(welcome: true)
+        }
     }
 
     private func buildMenu() {
@@ -48,61 +33,14 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
         capture.target = self
         menu.addItem(capture)
 
-        let shortcutItem = NSMenuItem(title: "Hold shortcut", action: nil, keyEquivalent: "")
-        let shortcutMenu = NSMenu()
-        for choice in shortcutKeys {
-            let item = NSMenuItem(title: choice.name, action: #selector(selectShortcut(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.name
-            item.state = shortcut.name == choice.name ? .on : .off
-            shortcutMenu.addItem(item)
-        }
-        shortcutItem.submenu = shortcutMenu
-        menu.addItem(shortcutItem)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsMenu), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
 
-        let hold = NSMenuItem(title: "Hold duration", action: nil, keyEquivalent: "")
-        let holdMenu = NSMenu()
-        for milliseconds in [200, 350, 500, 750, 1000] {
-            let item = NSMenuItem(title: "\(milliseconds) ms", action: #selector(selectDuration(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = milliseconds
-            item.state = (UserDefaults.standard.integer(forKey: "holdMilliseconds") == 0 ? 350 :
-                          UserDefaults.standard.integer(forKey: "holdMilliseconds")) == milliseconds ? .on : .off
-            holdMenu.addItem(item)
-        }
-        hold.submenu = holdMenu
-        menu.addItem(hold)
+        let updateItem = NSMenuItem(title: "Check for updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
 
-        let engine = NSMenuItem(title: "Search engine", action: nil, keyEquivalent: "")
-        let engineMenu = NSMenu()
-        for name in ["Google", "Bing", "DuckDuckGo"] {
-            let item = NSMenuItem(title: name, action: #selector(selectEngine(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = name
-            item.state = (UserDefaults.standard.string(forKey: "searchEngine") ?? "Google") == name ? .on : .off
-            engineMenu.addItem(item)
-        }
-        engine.submenu = engineMenu
-        menu.addItem(engine)
-        let translation = NSMenuItem(title: "Translate to", action: nil, keyEquivalent: "")
-        let translationMenu = NSMenu()
-        for (name, code) in languages {
-            let item = NSMenuItem(title: name, action: #selector(selectLanguage(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = code
-            item.state = (UserDefaults.standard.string(forKey: "translationLanguage") ?? "en") == code ? .on : .off
-            translationMenu.addItem(item)
-        }
-        translation.submenu = translationMenu
-        menu.addItem(translation)
-        let startup = NSMenuItem(title: "Start at login", action: #selector(toggleStartup(_:)), keyEquivalent: "")
-        startup.target = self
-        startup.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(startup)
-        let hwAccel = NSMenuItem(title: "Hardware acceleration (CoreML)", action: #selector(toggleHardwareAcceleration(_:)), keyEquivalent: "")
-        hwAccel.target = self
-        hwAccel.state = UserDefaults.standard.bool(forKey: "hardwareAcceleration") ? .on : .off
-        menu.addItem(hwAccel)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
@@ -110,44 +48,75 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
         status.menu = menu
     }
 
-    @objc private func selectShortcut(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.representedObject as? String, forKey: "shortcut")
-        buildMenu()
+    @objc private func openSettingsMenu() {
+        openSettingsWindow(welcome: false)
     }
 
-    @objc private func selectDuration(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag, forKey: "holdMilliseconds")
-        buildMenu()
-    }
-
-    @objc private func selectEngine(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.representedObject as? String, forKey: "searchEngine")
-        buildMenu()
-    }
-
-    @objc private func selectLanguage(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.representedObject as? String, forKey: "translationLanguage")
-        buildMenu()
-    }
-
-    @objc private func toggleStartup(_ sender: NSMenuItem) {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            showError("Start at login: \(error.localizedDescription)")
+    private func openSettingsWindow(welcome: Bool) {
+        dismissOverlays()
+        if settingsWindow == nil {
+            let win = MacSettingsWindow(showWelcome: welcome)
+            win.onSettingsChanged = { [weak self] in self?.buildMenu() }
+            win.onTryCapture = { [weak self] in self?.captureNow() }
+            win.onCheckUpdates = { [weak self] in self?.checkForUpdates() }
+            settingsWindow = win
         }
-        buildMenu()
+        settingsWindow?.refreshState()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func toggleHardwareAcceleration(_ sender: NSMenuItem) {
-        let next = !UserDefaults.standard.bool(forKey: "hardwareAcceleration")
-        UserDefaults.standard.set(next, forKey: "hardwareAcceleration")
-        OCRBridge.resetWorker()
-        buildMenu()
+    @objc private func checkForUpdates() {
+        settingsWindow?.setUpdateLabel("Checking…")
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        guard let url = URL(string: "https://api.github.com/repos/SulkBash/ScreenToSearch/releases/latest") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("ScreenToSearch/\(current)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            Task { @MainActor in
+                guard let self else { return }
+                if let err {
+                    self.settingsWindow?.setUpdateLabel("v\(current) · Check updates")
+                    self.showInfo("Update Check", "Could not check for updates: \(err.localizedDescription)")
+                    return
+                }
+                guard let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = obj["tag_name"] as? String,
+                      let html = obj["html_url"] as? String else {
+                    self.settingsWindow?.setUpdateLabel("v\(current) · Check updates")
+                    return
+                }
+                let latest = tag.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "v"))
+                if Self.isNewer(current: current, candidate: latest) {
+                    self.settingsWindow?.setUpdateLabel("Update v\(latest)")
+                    let alert = NSAlert()
+                    alert.messageText = "Screen to Search v\(latest) Available"
+                    alert.informativeText = "You are currently on v\(current). Open the GitHub Releases page (with SHA256SUMS.txt) to download v\(latest)?"
+                    alert.addButton(withTitle: "Open Releases")
+                    alert.addButton(withTitle: "Later")
+                    if alert.runModal() == .alertFirstButtonReturn, let relURL = URL(string: html) {
+                        NSWorkspace.shared.open(relURL)
+                    }
+                } else {
+                    self.settingsWindow?.setUpdateLabel("Up to date")
+                    self.showInfo("Screen to Search", "You are running the latest version (v\(current)).")
+                }
+            }
+        }.resume()
+    }
+
+    private static func isNewer(current: String, candidate: String) -> Bool {
+        let parse: (String) -> [Int] = { s in
+            s.split(separator: "-").first.map(String.init)?.split(separator: ".").compactMap { Int($0) } ?? [0, 0, 0]
+        }
+        let c = parse(current), n = parse(candidate)
+        for i in 0..<max(c.count, n.count) {
+            let cv = i < c.count ? c[i] : 0
+            let nv = i < n.count ? n[i] : 0
+            if nv != cv { return nv > cv }
+        }
+        return false
     }
 
     @objc private func quitApp() {
@@ -186,21 +155,31 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
             CGEvent.tapEnable(tap: eventTap, enable: true)
             return
         }
-        if type == .flagsChanged, flags.intersection(shortcut.modifiers) != shortcut.modifiers {
+        let sc = shortcut
+        guard sc.isEnabled else { return }
+        if type == .flagsChanged, flags.intersection(sc.modifiers) != sc.modifiers {
             holdTask?.cancel()
             holdTask = nil
         }
-        guard code == shortcut.code, type == .keyDown || type == .keyUp || type == .flagsChanged else { return }
+        guard code == sc.keyCode, type == .keyDown || type == .keyUp || type == .flagsChanged else { return }
         if pressed {
-            guard flags.intersection(shortcut.modifiers) == shortcut.modifiers else { return }
+            guard flags.intersection(sc.modifiers) == sc.modifiers else { return }
+            let duration = UserDefaults.standard.object(forKey: "holdMilliseconds") == nil
+                ? 350
+                : UserDefaults.standard.integer(forKey: "holdMilliseconds")
+            if duration <= 0 {
+                holdTask?.cancel()
+                holdTask = nil
+                captureNow()
+                return
+            }
             guard holdTask == nil else { return }
             let task = DispatchWorkItem { [weak self] in
                 self?.holdTask = nil
                 self?.captureNow()
             }
             holdTask = task
-            let duration = UserDefaults.standard.integer(forKey: "holdMilliseconds")
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(duration == 0 ? 350 : duration), execute: task)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(duration), execute: task)
         } else {
             holdTask?.cancel()
             holdTask = nil
@@ -228,7 +207,6 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                 }
                 if captures.isEmpty { throw NSError(domain: "ScreenToSearch", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "No displays were available for capture."]) }
-                // Prioritize the display containing the cursor first.
                 let mouseLoc = NSEvent.mouseLocation
                 captures.sort { a, b in
                     a.0.frame.contains(mouseLoc) && !b.0.frame.contains(mouseLoc)
@@ -257,7 +235,6 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                         }
                     }
                 }
-                // Run OCR in cursor-monitor-first order with Wave 0/Wave 1 partial streaming.
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     for (overlay, image, focus) in ocrJobs {
                         do {
@@ -272,7 +249,10 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
                                 }
                             }
                             Task { @MainActor [weak overlay] in
-                                if let overlay, overlay.isVisible { overlay.surface.words = words }
+                                if let overlay, overlay.isVisible {
+                                    overlay.surface.words = words
+                                    overlay.surface.ocrScanning = false
+                                }
                             }
                         } catch {
                             Task { @MainActor [weak self] in self?.showError("OCR: \(error.localizedDescription)") }
@@ -289,12 +269,34 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
     private func perform(_ action: OverlayAction, on surface: CaptureSurface) {
         switch action {
         case .openLink:
-            guard let url = surface.selectedQr?.webURL else { showError("Select a QR code with a web link."); return }
-            guard NSWorkspace.shared.open(url) else { showError("Could not open the web link."); return }
+            guard let url = surface.selectedQr?.parsedPayload.actionURL else { showError("No link found in this code."); return }
+            guard NSWorkspace.shared.open(url) else { showError("Could not open the link."); return }
+        case .copyWifiPassword:
+            if case .wifi(_, let password, _) = surface.selectedQr?.parsedPayload, !password.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(password, forType: .string)
+            }
+        case .copyWifiSsid:
+            if case .wifi(let ssid, _, _) = surface.selectedQr?.parsedPayload, !ssid.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(ssid, forType: .string)
+            }
         case .copyQrContents:
-            guard let code = surface.selectedQr else { showError("Select a QR code first."); return }
+            guard let code = surface.selectedQr else { showError("Select a barcode or QR code first."); return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(code.text, forType: .string)
+        case .openEntityUrl:
+            if let url = surface.detectedEntities.url { NSWorkspace.shared.open(url) }
+        case .sendEntityEmail:
+            if let email = surface.detectedEntities.email, let url = URL(string: "mailto:\(email)") {
+                NSWorkspace.shared.open(url)
+            }
+        case .copyEntityColor:
+            let colStr = surface.pickedColorText ?? surface.detectedEntities.color?.hex
+            if let colStr {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(colStr, forType: .string)
+            }
         case .copyText:
             guard !surface.selectedText.isEmpty else { showError("Select text first."); return }
             NSPasteboard.general.clearContents()
@@ -303,6 +305,23 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
             guard let image = surface.selectedImage else { showError("Select an image area first."); return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.writeObjects([image])
+        case .saveImage:
+            guard let image = surface.selectedImage,
+                  let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                showError("Select an image area first.")
+                return
+            }
+            dismissOverlays()
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.nameFieldStringValue = "ScreenToSearch-\(Int(Date().timeIntervalSince1970)).png"
+            NSApp.activate(ignoringOtherApps: true)
+            if panel.runModal() == .OK, let dest = panel.url {
+                try? png.write(to: dest)
+            }
+            return
         case .search, .translate:
             let text = surface.selectedText
             guard !text.isEmpty else { showError("Select text first."); return }
@@ -337,6 +356,14 @@ private let languages: [(String, String)] = [("English", "en"), ("Spanish", "es"
         alert.messageText = "Screen to Search"
         alert.informativeText = message
         alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+    private func showInfo(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
         alert.runModal()
     }
 }
