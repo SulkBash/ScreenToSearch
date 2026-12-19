@@ -82,8 +82,16 @@ jobs:
           & $iscc "/DAppVersion=$ver" "/DSourceDir=$((Resolve-Path publish).Path)" "/DOutputDir=$((Resolve-Path dist-win).Path)" packaging\windows\ScreenToSearch.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with $LASTEXITCODE" }
           Move-Item dist-win\ScreenToSearch-Setup-win-x64.exe ScreenToSearch-Setup-win-x64.exe -Force
+      - name: Check optional SignPath configuration
+        id: signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          $enabled = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) { 'false' } else { 'true' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=$enabled"
       - name: Optional free SignPath.io OSS code signing
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -94,7 +102,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-win
       - name: Apply signed Windows installer if SignPath ran
-        if: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
           if (Test-Path signed-win/ScreenToSearch-Setup-win-x64.exe) {
