@@ -14,7 +14,7 @@ Full native Rust implementation of ScreenToSearch for Windows (`x86_64-pc-window
   - `hooks.rs`: `WH_KEYBOARD_LL` + `RIDEV_INPUTSINK` Raw Input hold shortcut with short-tap replay.
   - `capture.rs`: Parallel multi-monitor Win32 `BitBlt` + `CreateDIBSection` capture.
   - `worker.rs`: Out-of-process `--ocr-worker` over Win32 Named Pipe + `CreateFileMappingW` shared memory + 60 s idle auto-exit.
-  - `overlay.rs`: Fullscreen multi-monitor Win32 overlay (Smart/Text/Rectangle/Lasso modes, Wave 1 cursor-first streaming OCR, QR panel, undo, keyboard nav, clipboard text & `CF_DIB` copy).
+  - `overlay.rs`: Fullscreen multi-monitor Win32 overlay (Smart (Ctrl+drag for an exact rectangle), Lasso, and Color modes, [single-pass Windows OCR](../docs/windows-ocr.md), QR panel, undo, keyboard nav, clipboard text & `CF_DIB` copy).
   - `settings_ui.rs`: Frameless dark native Win32 Settings window with DWM rounded corners, shortcut recorder, hold slider, startup toggle, and dropdowns.
   - `selftest.rs`: `--ocr-image-report`, `--stage2-selftest`, and `--ocr-lifecycle-selftest`.
 

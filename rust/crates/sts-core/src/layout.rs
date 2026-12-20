@@ -89,20 +89,44 @@ pub fn build_text_groups(hits: &[OcrHit]) -> Vec<TextGroup> {
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut row_rtl_flags: Vec<bool> = Vec::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter_mut().enumerate() {
+    for row_idx in 0..rows.len() {
+        let (head, tail) = rows.split_at_mut(row_idx + 1);
+        let row = &mut head[row_idx];
         row.sort_by_key(|&i| word_box(&hits[i].word).left());
         let is_rtl_row = text::is_predominantly_rtl(row.iter().map(|&i| hits[i].word.text.as_str()));
         row_rtl_flags.push(is_rtl_row);
+        // A one-digit continuation under a row of short labels is common
+        // on desktops. Narrow the word gap only for the row above it.
+        let wrapped_digit = row.len() >= 3 && tail.first().is_some_and(|next| {
+            if next.len() != 1 {
+                return false;
+            }
+            let digit = &hits[next[0]].word;
+            if digit.text.len() != 1 || !digit.text.as_bytes()[0].is_ascii_digit() {
+                return false;
+            }
+            let below = word_box(digit);
+            row.iter().any(|&i| link_score(word_box(&hits[i].word), below) > 0.0)
+        });
+        let span = if is_rtl_row {
+            None
+        } else {
+            label_span(row, tail.first().map(Vec::as_slice), hits, wrapped_digit)
+        };
         let mut current: Option<usize> = None;
-        for &idx in row.iter() {
+        for (k, &idx) in row.iter().enumerate() {
             let b = word_box(&hits[idx].word);
             let (gap, prev_h) = match current {
                 Some(seg_i) => (b.left() - segments[seg_i].bounds.right(), segments[seg_i].bounds.height),
                 None => (i32::MAX, b.height),
             };
             let max_gap = ((b.height.min(prev_h) as f64) * 0.75).round() as i32;
-            let max_gap = max_gap.max(12);
-            if current.is_none() || gap > max_gap {
+            let max_gap = if wrapped_digit {
+                (b.height.min(prev_h) * 11 / 20).max(6)
+            } else {
+                max_gap.max(12)
+            };
+            if current.is_none() || gap > max_gap || span.is_some_and(|(l, r)| k == l || k == r) {
                 segments.push(Segment {
                     row: row_idx,
                     words: vec![idx],
@@ -291,6 +315,111 @@ fn union(parent: &mut [usize], a: usize, b: usize) {
     parent[rb] = ra;
 }
 
+// A lone digit on the next line can identify the boundaries of a desktop
+// caption even when the gaps to its neighbors look like word spaces.
+fn label_span(
+    row: &[usize],
+    next: Option<&[usize]>,
+    hits: &[OcrHit],
+    wrapped: bool,
+) -> Option<(usize, usize)> {
+    let below = next?;
+    if row.len() < 3 || below.len() != 1 {
+        return None;
+    }
+    let digit = &hits[below[0]].word;
+    if digit.text.len() != 1 || !digit.text.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let d = word_box(digit);
+    if d.height < 6 || d.width > d.height * 3 / 2 {
+        return None;
+    }
+    let at = |j: usize| word_box(&hits[row[j]].word);
+    // Preserve an already centered run. A middle pair can be even closer
+    // to the digit by chance when a full caption is the right answer.
+    let mut run = at(0);
+    let mut centered = false;
+    for k in 1..=row.len() {
+        let b = at(k.min(row.len() - 1));
+        if k == row.len()
+            || b.left() - run.right()
+                > if wrapped {
+                    (b.height.min(run.height) * 11 / 20).max(6)
+                } else {
+                    ((b.height.min(run.height) * 3 + 2) / 4).max(12)
+                }
+        {
+            if run.height <= d.height * 3
+                && link_score(run, d) > 0.0
+                && (run.left() + run.right() - d.left() - d.right()).abs() <= run.height * 3 / 2
+            {
+                centered = true;
+            }
+            run = b;
+        } else {
+            run = run.union(b);
+        }
+    }
+    let mut best = None;
+    let mut score = i32::MAX;
+    for i in 0..row.len() {
+        let first = at(i);
+        if first.left() > d.right() {
+            break;
+        }
+        if first.height > d.height * 3 || first.height * 3 < d.height * 2 {
+            continue;
+        }
+        let mut rect = first;
+        let mut inner = 0;
+        for j in i..(i + 5).min(row.len()) {
+            let b = at(j);
+            if b.height > first.height * 2 || 2 * b.height < first.height || !same_row(first, b) {
+                break;
+            }
+            if j > i {
+                inner = inner.max(b.left() - rect.right());
+                if inner * 2 > first.height {
+                    break;
+                }
+                rect = rect.union(b);
+            }
+            let h = rect.height;
+            let error = (rect.left() + rect.right() - d.left() - d.right()).abs();
+            if rect.width < h * 2
+                || rect.width > h * 9
+                || error * 2 > h
+                || link_score(rect, d) <= 0.0
+            {
+                continue;
+            }
+            let boundary =
+                |side: RectI, gap: i32| side.height > h * 3 || gap * 4 >= h && gap >= inner;
+            if i > 0 && !boundary(at(i - 1), rect.left() - at(i - 1).right()) {
+                continue;
+            }
+            if j + 1 < row.len() && !boundary(at(j + 1), at(j + 1).left() - rect.right()) {
+                continue;
+            }
+            if centered {
+                if i == 0 || j + 1 == row.len() {
+                    continue;
+                }
+                let edge = (rect.left() - at(i - 1).right()).min(at(j + 1).left() - rect.right());
+                if edge * 5 < h * 2 || edge * 2 < inner * 3 {
+                    continue;
+                }
+            }
+            if error < score {
+                best = Some((i, j + 1));
+                score = error;
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +433,66 @@ mod tests {
             space_before: None,
             characters: None,
         }
+    }
+
+    #[test]
+    fn wrapped_digit_does_not_join_neighboring_icon_labels() {
+        let mut doc = OcrDocument {
+            text: String::new(),
+            lines: vec![
+                OcrLine {
+                    text: String::new(),
+                    bounds: PixelBounds::new(45., 126., 303., 28.),
+                    words: vec![
+                        mk_word("Riot", 45., 127., 35., 26.),
+                        mk_word("Client", 85., 128., 43., 26.),
+                        mk_word("Slime", 145., 126., 41., 28.),
+                        mk_word("Rancher", 196., 126., 60., 28.),
+                        mk_word("AI", 284., 126., 18., 28.),
+                        mk_word("Tools", 307., 126., 41., 28.),
+                    ],
+                },
+                OcrLine {
+                    text: "2".into(),
+                    bounds: PixelBounds::new(191., 155., 14., 18.),
+                    words: vec![mk_word("2", 191., 155., 14., 18.)],
+                },
+            ],
+        };
+        let groups = build_text_groups(&flatten(&doc));
+        assert!(groups.iter().any(|g| g.text == "Slime Rancher 2"));
+        assert!(groups.iter().any(|g| g.text == "Riot Client"));
+        assert!(groups.iter().any(|g| g.text == "AI Tools"));
+        doc.lines.pop();
+        assert_eq!(build_text_groups(&flatten(&doc)).len(), 2);
+    }
+
+
+
+    #[test]
+    fn single_digit_centers_a_title_between_close_neighbors() {
+        let doc = OcrDocument {
+            text: String::new(),
+            lines: vec![
+                OcrLine {
+                    text: String::new(),
+                    bounds: PixelBounds::new(0., 0., 192., 20.),
+                    words: vec![
+                        mk_word("One", 0., 0., 32., 20.),
+                        mk_word("Middle", 42., 0., 52., 20.),
+                        mk_word("Title", 98., 0., 42., 20.),
+                        mk_word("Next", 150., 0., 42., 20.),
+                    ],
+                },
+                OcrLine {
+                    text: "2".into(),
+                    bounds: PixelBounds::new(85., 23., 12., 20.),
+                    words: vec![mk_word("2", 85., 23., 12., 20.)],
+                },
+            ],
+        };
+        let groups = build_text_groups(&flatten(&doc));
+        assert!(groups.iter().any(|g| g.text == "Middle Title 2"), "{groups:?}");
     }
 
     #[test]

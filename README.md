@@ -26,14 +26,14 @@ Prebuilt installers, portable archives, package manager manifests, and `SHA256SU
 Hold your shortcut (350 ms by default, or set to `0 ms` for instant trigger) or click **Capture** from the tray or menu bar icon to freeze all displays.
 
 - **Smart (`A`)** (default): click a word, double-click a line or block, drag across text, click any highlighted QR code or 1D/2D barcode, or drag an empty area (extracts text if present, otherwise crops the image).
-- **Text (`T`)**: select individual characters.
-- **Rect (`R`)**: draw a rectangular crop box, then drag any of the 8 corner/edge handles to resize or drag inside to move.
+- **Ctrl + drag** in Smart on Windows keeps the exact box you draw, even over text. Drag inside to move the crop or use its eight handles to resize.
+- **Text (`T`) and Rect (`R`)** remain separate modes on macOS and Linux.
 - **Lasso (`L`)**: draw a smooth freehand cutout with alpha transparency.
 - **Color (`E`)**: pixel-accurate eyedropper with an 11×11 magnifying loupe (`Click` copies `#RRGGBB`, `Shift+Click` copies `rgb(r, g, b)`).
 
 From a selection, you can **Copy text**, **Copy image**, **Pin** to screen (`P`), **Save PNG** (`Ctrl+S`), **Search** (Google, Bing, or DuckDuckGo), **Translate** (12 target languages), or use automatic **Open link**, **Email**, and live **color-swatch `#HEX`** actions detected in OCR text. For **QR codes and 1D/2D barcodes** (Data Matrix, Aztec, PDF417, EAN-13/8, UPC-A/E, Code 128/39/93, ITF, Codabar), structured payloads such as **Wi-Fi** (`Copy password` / `Copy SSID`), **vCard**, **mailto:**, **geo:** (`Open map`), and web links get tailored previews and one-click actions.
 
-| Select text (`A` / `T`) | Freehand or box cutout (`L` / `R`) |
+| Select text (`A`) | Freehand cutout (`L`) |
 | --- | --- |
 | ![Select the words Eagle Nebula in an image and choose Copy text.](docs/media/demo-smart-text.webp) | ![Press L, trace a pillar of gas and dust, and copy the cutout.](docs/media/demo-lasso-image.webp) |
 
@@ -45,14 +45,14 @@ From a selection, you can **Copy text**, **Copy image**, **Pin** to screen (`P`)
 
 | Key | Action |
 | --- | --- |
-| <kbd>A</kbd> / <kbd>T</kbd> / <kbd>R</kbd> / <kbd>L</kbd> / <kbd>E</kbd> | Switch between Smart, Text, Rectangle, Lasso, and Color Eyedropper modes |
+| <kbd>A</kbd> / <kbd>L</kbd> / <kbd>E</kbd> | Switch between Smart, Lasso, and Color Eyedropper |
+| <kbd>Ctrl</kbd> + drag | Draw an exact rectangle in Smart (Windows) |
 | <kbd>Q</kbd> | Select or cycle through detected QR codes and barcodes in Smart mode |
 | <kbd>Z</kbd> / hold <kbd>Alt</kbd> | Toggle or peek with the 11×11 pixel magnifying loupe (Windows) |
 | <kbd>P</kbd> | Pin the current selection as an always-on-top floating reference window (Windows) |
-| <kbd>M</kbd> | Find & review matching prices, codes, emails, or repeated words on screen (Windows) |
-| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move between words (<kbd>←</kbd>/<kbd>→</kbd> step by character in Text mode) |
-| <kbd>Shift</kbd> + Arrow keys | Extend or shrink a word or character selection |
-| <kbd>Enter</kbd> | Select the focused word or character |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move between words (on Windows hold Ctrl with Left or Right to step by character) |
+| <kbd>Shift</kbd> + Arrow keys | Extend or shrink a word selection. Add Ctrl for characters on Windows |
+| <kbd>Enter</kbd> | Select the focused word. Add Ctrl for a single character on Windows |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>⌘</kbd>+<kbd>C</kbd> | Copy selected code contents, text, or image |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>⌘</kbd>+<kbd>S</kbd> | Save selected cutout as a transparent PNG |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>⌘</kbd>+<kbd>Z</kbd> | Undo the last selection |
@@ -158,7 +158,7 @@ bindsym --release F8 exec $HOME/.local/share/screen-to-search/launch --shortcut-
 
 - Screen capture, PP-OCRv6 text recognition (LTR, RTL Arabic/Hebrew, and vertical CJK), pixel color sampling, and 1D/2D barcode/QR decoding all run locally. No screenshots or telemetry are sent anywhere.
 - **Search**, **Translate**, **Open link**, **Email**, **Open map**, and **Check for updates** make network requests only when you explicitly invoke them.
-- OCR runs in a separate worker process that loads models on demand, pre-warms during shortcut holds, and exits after 60 seconds of inactivity to release memory (~1.6 MB resident while idle on Windows). On 4K and ultrawide screens, overlapping tiles preserve small text and QR codes; Windows HDR displays are tone-mapped via DXGI.
+- On Windows, the OCR worker loads models on demand, pre-warms during shortcut holds, and exits after 60 seconds of inactivity. It detects text once per frame and streams nearby words first. Very small text on 4K and ultrawide screens can lose detail when the frame is scaled down. Windows HDR displays are tone-mapped via DXGI.
 - Very small, heavily stylized, or low-contrast text can be missed by OCR. On Windows, DRM-protected video and windows with display affinity protection appear blank in captures.
 
 ## License

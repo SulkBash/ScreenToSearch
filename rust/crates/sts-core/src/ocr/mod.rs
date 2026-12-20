@@ -1,7 +1,15 @@
 pub mod cal_rec_boxes;
 pub mod geometry;
 pub mod preprocess;
+mod recovery;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod cpu;
+#[cfg(test)]
+mod rounding_bench;
+#[cfg(test)]
+mod latency_bench;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,11 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use ndarray::Array4;
 use ort::environment::Environment;
 use ort::ep::CPU;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::TensorRef;
 use rayon::prelude::*;
 
@@ -24,12 +31,16 @@ use crate::ocr::geometry::{
     unclip_box,
 };
 use crate::ocr::preprocess::{
-    apply_vertical_letterbox, build_norm_lut, get_rotate_crop_image, normalize_bgra_to_chw,
+    letterbox, build_norm_lut, get_rotate_crop_image, normalize_bgra_to_chw,
     resize_bgra, resize_within_bounds, CropContext, ScaleParam,
 };
 use crate::text;
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+// Use ORT's built-in arena only on the tested CPU backend. Some targets
+// disable arenas even when requested, making the shrink run option invalid.
+const CPU_ARENA: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
 
 #[derive(Debug, Clone, Copy)]
 pub struct OcrOptions {
@@ -70,8 +81,8 @@ struct TextBlock {
     word_results: Option<Vec<WordBox>>,
 }
 
-struct PreparedInput {
-    image: RawBgraImage,
+struct PreparedInput<'a> {
+    image: Cow<'a, RawBgraImage>,
     scale: ScaleParam,
     letterbox_top: i32,
     bound_ratio_w: f32,
@@ -80,7 +91,7 @@ struct PreparedInput {
     origin_h: i32,
 }
 
-impl PreparedInput {
+impl PreparedInput<'_> {
     fn map_point(&self, p: &mut PointI) {
         let x = p.x as f32 * self.bound_ratio_w;
         let y = (p.y - self.letterbox_top) as f32 * self.bound_ratio_h;
@@ -109,8 +120,14 @@ impl OcrInitConfig {
     }
 }
 
+enum Detector {
+    Standard(Session),
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    Optimized(Box<cpu::Pipeline>),
+}
+
 pub struct OcrEngine {
-    det: Session,
+    det: Detector,
     rec_pool: Vec<Session>,
     keys: Vec<String>,
     norm_lut: [[f32; 256]; 3],
@@ -124,6 +141,15 @@ impl OcrEngine {
 
     pub fn execution_provider(&self) -> &'static str {
         self.provider_name
+    }
+
+    /// Whether this engine selected the specialized Windows CPU detector.
+    pub fn uses_optimized_detector(&self) -> bool {
+        match self.det {
+            Detector::Standard(_) => false,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Detector::Optimized(_) => true,
+        }
     }
 
     pub fn init_with_config(
@@ -144,6 +170,12 @@ impl OcrEngine {
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join(LIB_NAME)));
 
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            cpu::record_runtime(
+                ort_dylib.filter(|p| p.is_file())
+                    .or_else(|| env_dylib.as_deref().filter(|p| p.is_file()))
+                    .or(beside_exe.as_deref()),
+            );
             let builder = if let Some(dylib) = ort_dylib.filter(|p| p.is_file()) {
                 ort::init_from(dylib)
                     .map_err(|e| format!("Failed to load ONNX Runtime from {}: {e}", dylib.display()))?
@@ -177,7 +209,7 @@ impl OcrEngine {
         let build_det_cpu = || -> Result<Session, String> {
             Session::builder(env)
                 .map_err(|e| format!("det builder: {e}"))?
-                .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
+                .with_execution_providers([CPU::default().with_arena_allocator(CPU_ARENA).build()])
                 .map_err(|e| format!("det ep: {e}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| format!("det opt: {e}"))?
@@ -195,7 +227,7 @@ impl OcrEngine {
                 .map_err(|e| format!("Failed to load detector {}: {e}", det_path.display()))
         };
 
-        let build_det = || -> Result<(Session, &'static str), String> {
+        let build_det = || -> Result<(Detector, &'static str), String> {
             if config.hardware_acceleration {
                 #[cfg(target_os = "windows")]
                 {
@@ -225,7 +257,7 @@ impl OcrEngine {
                             .map_err(|e| e.to_string())
                     })();
                     if let Ok(sess) = dml_attempt {
-                        return Ok((sess, "DirectML"));
+                        return Ok((Detector::Standard(sess), "DirectML"));
                     }
                 }
                 #[cfg(target_os = "macos")]
@@ -257,17 +289,21 @@ impl OcrEngine {
                             .map_err(|e| e.to_string())
                     })();
                     if let Ok(sess) = coreml_attempt {
-                        return Ok((sess, "CoreML"));
+                        return Ok((Detector::Standard(sess), "CoreML"));
                     }
                 }
             }
-            Ok((build_det_cpu()?, "CPU"))
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            if let Some(fast) = cpu::Pipeline::try_new(env, &det_bytes, cores) {
+                return Ok((Detector::Optimized(fast), "CPU"));
+            }
+            Ok((Detector::Standard(build_det_cpu()?), "CPU"))
         };
 
         let build_rec = || -> Result<Session, String> {
             Session::builder(env)
                 .map_err(|e| format!("rec builder: {e}"))?
-                .with_execution_providers([CPU::default().with_arena_allocator(false).build()])
+                .with_execution_providers([CPU::default().with_arena_allocator(CPU_ARENA).build()])
                 .map_err(|e| format!("rec ep: {e}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| format!("rec opt: {e}"))?
@@ -286,7 +322,7 @@ impl OcrEngine {
         };
 
         // Initialize detector, keys, and all recognizer worker sessions concurrently across cores.
-        let ((det, provider_name), rec_pool, keys) = std::thread::scope(|s| -> Result<((Session, &'static str), Vec<Session>, Vec<String>), String> {
+        let ((det, provider_name), rec_pool, keys) = std::thread::scope(|s| -> Result<((Detector, &'static str), Vec<Session>, Vec<String>), String> {
             let det_h = s.spawn(build_det);
             let keys_h = s.spawn(|| load_keys(&keys_path));
             let rec_handles: Vec<_> = (0..rec_workers).map(|_| s.spawn(build_rec)).collect();
@@ -365,7 +401,7 @@ impl OcrEngine {
             }
 
             let identity_prep = PreparedInput {
-                image: src.clone(),
+                image: Cow::Borrowed(src),
                 scale: ScaleParam {
                     src_width: src.width as i32,
                     src_height: src.height as i32,
@@ -392,10 +428,56 @@ impl OcrEngine {
             );
         }
 
-        self.recognize_single_pass(src, options, focus, on_partial, cancel)
+        // A small native-resolution pass can make a word selectable long before
+        // the full CPU detector finishes. Never merge its guesses into the final scan.
+        if self.provider_name == "CPU" && options.max_side >= 1280
+            && let (Some(fp), Some(cb)) = (focus, on_partial.as_mut())
+            && let Some(rect) = preview_rect(src.width, src.height, fp)
+        {
+            if let Ok(doc) = self.cursor_preview(src, rect, fp, options, cancel)
+                && !doc.lines.is_empty() && !cancel.load(Ordering::Relaxed)
+            {
+                cb(doc);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("CANCELED".into());
+            }
+        }
+        let mut result = self.recognize_single_pass(src, options, focus, on_partial, cancel)?;
+        result.detect_ms = start.elapsed().as_secs_f32() * 1000.0;
+        Ok(result)
     }
 
-    fn recognize_single_pass(
+    fn cursor_preview(
+        &mut self, src: &RawBgraImage, rect: RectI, fp: PointI,
+        options: OcrOptions, cancel: &AtomicBool,
+    ) -> Result<OcrDocument, String> {
+        let crop = src.crop(rect, None, false)?;
+        let prep = prepare_input(&crop, rect.width);
+        let start = Instant::now();
+        let mut boxes = self.detect_boxes(&prep, options, cancel)?;
+        let local = PointI::new(fp.x - rect.x, fp.y - rect.y);
+        boxes.retain(|(quad, _)| {
+            let b = quad_rect(quad);
+            b.inflate(32, 16).contains_pt(local.x, local.y)
+                && (rect.x == 0 || b.x > 4)
+                && (rect.y == 0 || b.y > 4)
+                && (rect.right() == src.width as i32 || b.right() < rect.width - 4)
+                && (rect.bottom() == src.height as i32 || b.bottom() < rect.height - 4)
+        });
+        if boxes.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Ok(OcrDocument::default());
+        }
+        let mut doc = self.recognize_detected_boxes(
+            &prep, boxes, options, None, None, cancel, start, 0.0,
+        )?.document;
+        offset_document(&mut doc, rect.x as f64, rect.y as f64);
+        Ok(doc)
+    }
+
+    /// Detect the entire frame once, then stream the nearest recognized
+    /// words while the remaining crops finish. Used by the Windows worker.
+    pub fn recognize_single_pass(
         &mut self,
         src: &RawBgraImage,
         options: OcrOptions,
@@ -403,11 +485,18 @@ impl OcrEngine {
         on_partial: Option<&mut dyn FnMut(OcrDocument)>,
         cancel: &AtomicBool,
     ) -> Result<OcrOutcome, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("CANCELED".into());
+        }
         let start = Instant::now();
-        let prep = prepare_input(src, options.max_side);
-
-        // 1. Detection
-        let boxes = self.detect_boxes(&prep, options, cancel)?;
+        let mut prep = prepare_input(src, options.max_side);
+        let boxes = if recovery::needs_padding(prep.scale, options.max_side) {
+            let (padded, scale) = recovery::padded(&prep.image);
+            prep.scale = scale;
+            self.detect_frame(&padded, scale, options, cancel, true)?
+        } else {
+            self.detect_input(&prep, options, cancel, true)?
+        };
         let db_net_ms = start.elapsed().as_secs_f32() * 1000.0;
         if cancel.load(Ordering::Relaxed) {
             return Err("CANCELED".into());
@@ -443,7 +532,7 @@ impl OcrEngine {
         let mut text_lines: Vec<Option<TextLine>> = vec![None; total];
 
         if let (Some(fp), Some(cb)) = (focus, on_partial.as_mut()) {
-            if total > PRIORITY_WAVE + 2 {
+            if crops.iter().filter(|c| c.3 >= 0.0).count() > PRIORITY_WAVE + 2 {
                 let mut by_dist: Vec<usize> = (0..total).collect();
                 let dists: Vec<i64> = crops
                     .iter()
@@ -467,7 +556,7 @@ impl OcrEngine {
                 for &idx in wave1 {
                     if let Some(tl) = &text_lines[idx] {
                         let block = build_block(tl, &crops[idx].1, &prep, options.include_characters);
-                        if passes_filter(&block, options.text_score) {
+                        if recovery::accepts(tl, crops[idx].3) && passes_filter(&block, options.text_score) {
                             partial_blocks.push(block);
                         }
                     }
@@ -495,7 +584,7 @@ impl OcrEngine {
         for i in 0..total {
             if let Some(tl) = &text_lines[i] {
                 let block = build_block(tl, &crops[i].1, &prep, options.include_characters);
-                if passes_filter(&block, options.text_score) {
+                if recovery::accepts(tl, crops[i].3) && passes_filter(&block, options.text_score) {
                     blocks.push(block);
                 }
             }
@@ -517,28 +606,83 @@ impl OcrEngine {
         options: OcrOptions,
         cancel: &AtomicBool,
     ) -> Result<Vec<([PointI; 4], f32)>, String> {
+        self.detect_input(prep, options, cancel, false)
+    }
+
+    fn detect_input(
+        &mut self,
+        prep: &PreparedInput,
+        options: OcrOptions,
+        cancel: &AtomicBool,
+        refine_labels: bool,
+    ) -> Result<Vec<([PointI; 4], f32)>, String> {
         let dst_w = prep.scale.dst_width as u32;
         let dst_h = prep.scale.dst_height as u32;
+        if (prep.image.width, prep.image.height) == (dst_w, dst_h) {
+            return self.detect_frame(&prep.image, prep.scale, options, cancel, refine_labels);
+        }
         let resized = resize_bgra(&prep.image, dst_w, dst_h);
-        let tensor = normalize_bgra_to_chw(&resized, &self.norm_lut);
+        self.detect_frame(&resized, prep.scale, options, cancel, refine_labels)
+    }
+
+    #[cfg(test)]
+    fn detect_resized(
+        &mut self,
+        resized: &RawBgraImage,
+        scale: ScaleParam,
+        options: OcrOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<([PointI; 4], f32)>, String> {
+        self.detect_frame(resized, scale, options, cancel, false)
+    }
+
+    fn detect_frame(
+        &mut self,
+        resized: &RawBgraImage,
+        scale: ScaleParam,
+        options: OcrOptions,
+        cancel: &AtomicBool,
+        refine_labels: bool,
+    ) -> Result<Vec<([PointI; 4], f32)>, String> {
+        let tensor = normalize_bgra_to_chw(resized, &self.norm_lut);
 
         if cancel.load(Ordering::Relaxed) {
             return Err("CANCELED".into());
         }
 
-        let input_ref = TensorRef::from_array_view(tensor.view())
-            .map_err(|e| format!("det tensor: {e}"))?;
-        let outputs = self
-            .det
-            .run(ort::inputs![input_ref])
-            .map_err(|e| format!("det run: {e}"))?;
+        let run;
+        let outputs = match &mut self.det {
+            Detector::Standard(session) => {
+                let input_ref = TensorRef::from_array_view(tensor.view())
+                    .map_err(|e| format!("det tensor: {e}"))?;
+                if CPU_ARENA && self.provider_name == "CPU" {
+                    run = cpu_options()?;
+                    session.run_with_options(ort::inputs![input_ref], &run)
+                } else {
+                    session.run(ort::inputs![input_ref])
+                }.map_err(|e| format!("det run: {e}"))?
+            }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Detector::Optimized(pipeline) => {
+                let mut tensor = tensor;
+                pipeline.run(
+                    tensor.as_slice_mut().ok_or("Non-contiguous detector input")?,
+                    resized.height as usize,
+                    resized.width as usize,
+                    cancel,
+                )?
+            }
+        };
         let (_, pred_slice) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("det extract: {e}"))?;
 
-        let rows = dst_h as usize;
-        let cols = dst_w as usize;
+        let rows = resized.height as usize;
+        let cols = resized.width as usize;
         let pixel_count = rows * cols;
+        if pred_slice.len() != pixel_count {
+            return Err("Unexpected detector map size".into());
+        }
         let mut thresh = vec![0u8; pixel_count];
         for i in 0..pixel_count {
             thresh[i] = if pred_slice[i] > options.box_thresh { 1 } else { 0 };
@@ -572,13 +716,16 @@ impl OcrEngine {
             }
             let mut quad = [PointI::default(); 4];
             for j in 0..4 {
-                let x = ((clip_box[j].x / prep.scale.scale_width) as i32).clamp(0, prep.scale.src_width);
-                let y = ((clip_box[j].y / prep.scale.scale_height) as i32).clamp(0, prep.scale.src_height);
+                let x = ((clip_box[j].x / scale.scale_width) as i32).clamp(0, scale.src_width);
+                let y = ((clip_box[j].y / scale.scale_height) as i32).clamp(0, scale.src_height);
                 quad[j] = PointI::new(x, y);
             }
             boxes.push((quad, score));
         }
 
+        if refine_labels && options.max_side > 0 && !cancel.load(Ordering::Relaxed) {
+            recovery::refine(&mut boxes, resized, pred_slice, scale);
+        }
         sort_boxes_reading_order(&mut boxes);
         Ok(boxes)
     }
@@ -723,6 +870,14 @@ impl OcrEngine {
     }
 }
 
+fn cpu_options() -> Result<RunOptions, String> {
+    // Reuse scratch buffers across layers, then release unused arena regions
+    // at the end of each call instead of retaining the largest scan per worker.
+    let mut opts = RunOptions::new().map_err(|e| e.to_string())?;
+    opts.set("memory.enable_memory_arena_shrinkage", "cpu:0").map_err(|e| e.to_string())?;
+    Ok(opts)
+}
+
 fn recognize_single(
     session: &mut Session,
     crop: &RawBgraImage,
@@ -734,37 +889,16 @@ fn recognize_single(
     let dst_w = ((crop.width as f32 * scale).ceil() as u32).max(1);
     let resized = resize_bgra(crop, dst_w, DST_H);
 
-    let h = DST_H as usize;
-    let w = dst_w as usize;
-    let plane = h * w;
-    let mut buf = vec![0.0f32; 3 * plane];
-    let (p0, rest) = buf.split_at_mut(plane);
-    let (p1, p2) = rest.split_at_mut(plane);
-    let l0 = &norm_lut[0];
-    let l1 = &norm_lut[1];
-    let l2 = &norm_lut[2];
-
-    for r in 0..h {
-        let row_src = &resized.data[r * resized.stride..r * resized.stride + w * 4];
-        let dst_row = r * w;
-        let d0 = &mut p0[dst_row..dst_row + w];
-        let d1 = &mut p1[dst_row..dst_row + w];
-        let d2 = &mut p2[dst_row..dst_row + w];
-        for c in 0..w {
-            let px = c * 4;
-            d0[c] = l0[row_src[px] as usize];
-            d1[c] = l1[row_src[px + 1] as usize];
-            d2[c] = l2[row_src[px + 2] as usize];
-        }
-    }
-
-    let tensor = Array4::from_shape_vec((1, 3, h, w), buf)
-        .map_err(|e| format!("rec shape: {e}"))?;
+    let tensor = normalize_bgra_to_chw(&resized, norm_lut);
     let input_ref = TensorRef::from_array_view(tensor.view())
         .map_err(|e| format!("rec tensor: {e}"))?;
-    let outputs = session
-        .run(ort::inputs![input_ref])
-        .map_err(|e| format!("rec run: {e}"))?;
+    let run;
+    let outputs = if CPU_ARENA {
+        run = cpu_options()?;
+        session.run_with_options(ort::inputs![input_ref], &run)
+    } else {
+        session.run(ort::inputs![input_ref])
+    }.map_err(|e| format!("rec run: {e}"))?;
     let (shape, data) = outputs[0]
         .try_extract_tensor::<f32>()
         .map_err(|e| format!("rec extract: {e}"))?;
@@ -809,13 +943,14 @@ fn argmax_f32(row: &[f32]) -> (usize, f32) {
     (best_i, best_v)
 }
 
-fn prepare_input(origin: &RawBgraImage, max_side: i32) -> PreparedInput {
+fn prepare_input(origin: &RawBgraImage, max_side: i32) -> PreparedInput<'_> {
     let (bounded, bound_ratio_w, bound_ratio_h) = if max_side <= 0 {
-        resize_within_bounds(origin, 30, 2000)
+        let (image, rw, rh) = resize_within_bounds(origin, 30, 2000);
+        (Cow::Owned(image), rw, rh)
     } else {
-        (origin.clone(), 1.0, 1.0)
+        (Cow::Borrowed(origin), 1.0, 1.0)
     };
-    let (letterboxed, letterbox_top) = apply_vertical_letterbox(&bounded, 8.0, 30);
+    let (letterboxed, letterbox_top) = letterbox(bounded, 8.0, 30);
     let scale = if max_side > 0 {
         let orig_max = (origin.width as i32).max(origin.height as i32);
         let resize = max_side.min(orig_max);
@@ -1029,23 +1164,28 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
 
             let mut words: Vec<OcrWord> = Vec::with_capacity(parts.len());
             for (mut word, first_in_block) in parts {
-                if !words.is_empty() && (first_in_block || row_is_rtl) {
-                    let prev = &words[words.len() - 1];
+                if let Some(prev) = words.last() {
                     let gap = if row_is_rtl {
                         (prev.bounds.x - word.bounds.right())
                             .max(word.bounds.x - prev.bounds.right())
                     } else {
                         word.bounds.x - prev.bounds.right()
                     };
-                    let threshold = (prev.bounds.height.min(word.bounds.height) * 0.15).max(2.0);
+                    let height = prev.bounds.height.min(word.bounds.height);
                     let separate_latin = prev.text.len() > 1
                         && word.text.len() > 1
                         && prev.text.bytes().all(|b| b.is_ascii_alphabetic())
                         && word.text.bytes().all(|b| b.is_ascii_alphabetic());
                     if row_is_rtl {
                         word.space_before = Some(true);
-                    } else {
-                        word.space_before = Some(separate_latin || gap >= threshold);
+                    } else if first_in_block {
+                        word.space_before = Some(separate_latin || gap >= (height * 0.15).max(2.0));
+                    } else if word.space_before == Some(false)
+                        && separate_latin && gap >= (height * 0.70).max(4.0)
+                    {
+                        // A long blank interval can separate two icon labels even
+                        // when the decoder omitted a space inside a single box.
+                        word.space_before = Some(true);
                     }
                 }
                 words.push(word);
@@ -1092,6 +1232,21 @@ fn build_document(blocks: &[TextBlock]) -> OcrDocument {
         .collect::<Vec<_>>()
         .join("\r\n");
     OcrDocument { text: full_text, lines: merged }
+}
+
+fn preview_rect(width: u32, height: u32, focus: PointI) -> Option<RectI> {
+    // Multiples of 32 avoid interpolation. Shift at screen edges instead of
+    // clipping the window, keeping the detector input size constant.
+    let (w, h) = (width as i32, height as i32);
+    if w < 640 || h < 160 || w as i64 * (h as i64) < 900_000
+        || !RectI::new(0, 0, w, h).contains_pt(focus.x, focus.y) {
+        return None;
+    }
+    Some(RectI::new(
+        (focus.x - 320).clamp(0, w - 640),
+        (focus.y - 80).clamp(0, h - 160),
+        640, 160,
+    ))
 }
 
 fn offset_document(doc: &mut OcrDocument, dx: f64, dy: f64) {

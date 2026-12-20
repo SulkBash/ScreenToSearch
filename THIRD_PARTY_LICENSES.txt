@@ -9,6 +9,11 @@ Apache License 2.0 (see APACHE-2.0-LICENSE.txt):
   ppocrv6_small_dict.txt  SHA-256 b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d
 
 Model attribution and provenance:
+  Modified detector graphs and rearranged weights embedded in the Windows
+  binary are derived from PP-OCRv6_det_small.onnx under Apache License 2.0.
+  The corresponding graph partitions and packed kernels are stored under
+  rust/crates/sts-core/src/ocr/cpu/data. See tools/prepare_cpu_detector.py.
+
   PaddleOCR: https://github.com/PaddlePaddle/PaddleOCR
   RapidOCR model notice: https://rapidai.github.io/RapidOCRDocs/main/en/model_licenses/
 

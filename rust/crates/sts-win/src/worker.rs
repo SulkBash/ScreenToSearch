@@ -645,7 +645,7 @@ pub fn run_worker_process(pipe_name: &str, cancel_name: &str, parent_pid: u32) -
             } else {
                 None
             };
-            eng.recognize(&img, opts, focus, cb, &cancel_flag)
+            eng.recognize_single_pass(&img, opts, focus, cb, &cancel_flag)
         })();
 
         stop_watch.store(true, Ordering::Relaxed);

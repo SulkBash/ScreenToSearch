@@ -1,12 +1,16 @@
 use std::ptr;
 
 use sts_core::models::RawBgraImage;
+use sts_core::ocr::preprocess::resize_bgra;
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreatePen, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetStockObject, InvalidateRect, Rectangle, ReleaseDC, SelectObject, SetStretchBltMode,
+    GetStockObject, InvalidateRect, Rectangle, SelectObject, SetStretchBltMode,
     StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC,
     HOLLOW_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
 };
@@ -42,6 +46,8 @@ struct PinState {
     hwnd: HWND,
     image: RawBgraImage,
     dib: HBITMAP,
+    cutout: bool,
+    opacity: u8,
     orig_w: i32,
     orig_h: i32,
     scale: f64,
@@ -49,11 +55,14 @@ struct PinState {
 }
 
 impl PinState {
-    fn new(image: RawBgraImage) -> Self {
+    fn new(image: RawBgraImage) -> Option<Self> {
         let orig_w = (image.width as i32).max(24);
         let orig_h = (image.height as i32).max(24);
-        let dib = create_pin_dib(&image);
-        Self {
+        let cutout = image.data.chunks_exact(4).any(|px| px[3] != 255);
+        let dib = create_pin_dib(&image)?;
+        Some(Self {
+            cutout,
+            opacity: 255,
             hwnd: HWND::default(),
             image,
             dib,
@@ -61,12 +70,15 @@ impl PinState {
             orig_h,
             scale: 1.0,
             flash_green: false,
-        }
+        })
     }
 
     fn copy_image(&mut self) {
         if copy_bgra_to_clipboard(self.hwnd, &self.image).is_ok() {
             history::push_image(self.image.clone());
+            if self.cutout {
+                return;
+            }
             self.flash_green = true;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -80,7 +92,23 @@ impl PinState {
     }
 
     fn apply_scale(&mut self, new_scale: f64) {
-        self.scale = new_scale.clamp(0.25, 4.0);
+        let scale = new_scale.clamp(0.25, 4.0);
+        if self.cutout {
+            let w = (self.image.width as f64 * scale).round().max(1.0) as u32;
+            let h = (self.image.height as f64 * scale).round().max(1.0) as u32;
+            // Limit the temporary buffers needed for large multi-monitor captures.
+            if u64::from(w) * u64::from(h) > 64 * 1024 * 1024 {
+                return;
+            }
+            let Some(mut dib) = create_pin_dib(&resize_bgra(&self.image, w, h)) else { return };
+            if self.present_cutout(dib, w, h) {
+                std::mem::swap(&mut self.dib, &mut dib);
+                self.scale = scale;
+            }
+            unsafe { let _ = DeleteObject(dib.into()); }
+            return;
+        }
+        self.scale = scale;
         let nw = ((self.orig_w as f64) * self.scale).round().max(48.0) as i32 + 4;
         let nh = ((self.orig_h as f64) * self.scale).round().max(32.0) as i32 + 4;
         unsafe {
@@ -97,7 +125,39 @@ impl PinState {
         }
     }
 
-    fn set_opacity(&self, alpha: u8) {
+    // Per-pixel layered windows must never use SetLayeredWindowAttributes.
+    fn present_cutout(&self, dib: HBITMAP, w: u32, h: u32) -> bool {
+        let size = SIZE { cx: w as i32, cy: h as i32 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: self.opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return false;
+            }
+            let old = SelectObject(dc, dib.into());
+            let result = UpdateLayeredWindow(
+                self.hwnd, None, None, Some(&size), Some(dc), Some(&POINT::default()),
+                COLORREF(0), Some(&blend), ULW_ALPHA,
+            );
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            result.is_ok()
+        }
+    }
+
+    fn set_opacity(&mut self, alpha: u8) {
+        if self.cutout {
+            self.opacity = alpha;
+            let w = (self.image.width as f64 * self.scale).round().max(1.0) as u32;
+            let h = (self.image.height as f64 * self.scale).round().max(1.0) as u32;
+            self.present_cutout(self.dib, w, h);
+            return;
+        }
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
         }
@@ -210,7 +270,8 @@ pub fn create_pin_window(image: RawBgraImage, screen_x: i32, screen_y: i32) -> O
     register_class();
     let w = (image.width as i32).max(24) + 4;
     let h = (image.height as i32).max(24) + 4;
-    let state = Box::new(PinState::new(image));
+    let state = Box::new(PinState::new(image)?);
+    let inset = if state.cutout { 0 } else { 2 };
     let ptr = Box::into_raw(state);
     let class_w = to_wide(PIN_CLASS);
     let title_w = to_wide("Pinned Capture");
@@ -221,8 +282,8 @@ pub fn create_pin_window(image: RawBgraImage, screen_x: i32, screen_y: i32) -> O
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
-            screen_x - 2,
-            screen_y - 2,
+            screen_x - inset,
+            screen_y - inset,
             w,
             h,
             None,
@@ -237,6 +298,15 @@ pub fn create_pin_window(image: RawBgraImage, screen_x: i32, screen_y: i32) -> O
         return None;
     }
     unsafe {
+        let state = &*ptr;
+        if state.cutout {
+            if !state.present_cutout(state.dib, state.image.width, state.image.height) {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            return Some(hwnd);
+        }
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         let rounded: i32 = 3; // DWMWCP_ROUNDSMALL
         let _ = DwmSetWindowAttribute(
@@ -250,7 +320,17 @@ pub fn create_pin_window(image: RawBgraImage, screen_x: i32, screen_y: i32) -> O
     Some(hwnd)
 }
 
-fn create_pin_dib(img: &RawBgraImage) -> HBITMAP {
+fn premultiply_row(src: &[u8], dst: &mut [u8]) {
+    for (pixel, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let alpha = pixel[3] as u16;
+        for c in 0..3 {
+            out[c] = ((pixel[c] as u16 * alpha + 127) / 255) as u8;
+        }
+        out[3] = pixel[3];
+    }
+}
+
+fn create_pin_dib(img: &RawBgraImage) -> Option<HBITMAP> {
     let w = img.width as i32;
     let h = img.height as i32;
     let bmi = BITMAPINFO {
@@ -266,32 +346,50 @@ fn create_pin_dib(img: &RawBgraImage) -> HBITMAP {
         ..Default::default()
     };
     unsafe {
-        let dc = GetDC(None);
         let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-        let hbmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let hbmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
         let row_bytes = (w as usize) * 4;
         let dst_base = bits as *mut u8;
         for y in 0..(h as usize) {
             let src = &img.data[y * img.stride..y * img.stride + row_bytes];
             let dst = std::slice::from_raw_parts_mut(dst_base.add(y * row_bytes), row_bytes);
-            for x in 0..(w as usize) {
-                let i = x * 4;
-                let a = src[i + 3] as u32;
-                if a == 255 {
-                    dst[i..i + 4].copy_from_slice(&src[i..i + 4]);
-                } else {
-                    // Subtle dark checkerboard behind transparent lasso pixels
-                    let checker: u32 = if ((x / 8) + (y / 8)) % 2 == 0 { 36 } else { 52 };
-                    let inv = 255 - a;
-                    dst[i] = ((src[i] as u32 * a + checker * inv) / 255) as u8;
-                    dst[i + 1] = ((src[i + 1] as u32 * a + checker * inv) / 255) as u8;
-                    dst[i + 2] = ((src[i + 2] as u32 * a + checker * inv) / 255) as u8;
-                    dst[i + 3] = 255;
-                }
-            }
+            premultiply_row(src, dst);
         }
-        ReleaseDC(None, dc);
-        hbmp
+        Some(hbmp)
+    }
+}
+
+#[test]
+fn cutout_preserves_transparency_and_premultiplies_edges() {
+    let mut out = [0; 12];
+    premultiply_row(&[140, 80, 255, 0, 140, 80, 255, 128, 140, 80, 255, 255], &mut out);
+    assert_eq!(out, [0, 0, 0, 0, 70, 40, 128, 128, 140, 80, 255, 255]);
+}
+
+#[test]
+fn hidden_layered_window_accepts_zoom_and_opacity() {
+    let mut pin = PinState::new(RawBgraImage {
+        width: 32,
+        height: 24,
+        stride: 128,
+        data: [0, 0, 0, 0, 60, 80, 100, 255].repeat(16 * 24),
+    }).unwrap();
+    assert!(pin.cutout);
+    register_class();
+    unsafe {
+        let class = to_wide(PIN_CLASS);
+        pin.hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW, PCWSTR(class.as_ptr()), PCWSTR::null(),
+            WS_POPUP, 0, 0, 32, 24, None, None, GetModuleHandleW(None).ok().map(Into::into), None,
+        ).unwrap();
+        assert!(pin.present_cutout(pin.dib, 32, 24));
+        pin.set_opacity(140);
+        pin.apply_scale(2.0);
+        let mut rect = RECT::default();
+        GetWindowRect(pin.hwnd, &mut rect).unwrap();
+        DestroyWindow(pin.hwnd).unwrap();
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (64, 48));
+        assert_eq!(pin.opacity, 140);
     }
 }
 
@@ -335,7 +433,7 @@ unsafe extern "system" fn pin_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            st.paint(hdc);
+            if !st.cutout { st.paint(hdc); }
             unsafe { let _ = EndPaint(hwnd, &ps); }
             LRESULT(0)
         }

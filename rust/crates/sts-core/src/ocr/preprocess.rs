@@ -1,4 +1,4 @@
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use ndarray::Array4;
 
@@ -82,6 +82,10 @@ pub struct ScaleParam {
 
 impl ScaleParam {
     pub fn for_max_side(src_w: i32, src_h: i32, max_side: i32) -> Self {
+        Self::scaled(src_w, src_h, max_side, cfg!(feature = "ocr-rounding"))
+    }
+
+    pub(super) fn scaled(src_w: i32, src_h: i32, max_side: i32, fixed: bool) -> Self {
         let mut dst_w = src_w;
         let mut dst_h = src_h;
         if dst_w > dst_h {
@@ -93,14 +97,14 @@ impl ScaleParam {
             dst_h = max_side;
             dst_w = (dst_w as f32 * scale) as i32;
         }
-        if dst_w % 32 != 0 {
-            dst_w = ((dst_w / 32) - 1) * 32;
-            dst_w = dst_w.max(32);
-        }
-        if dst_h % 32 != 0 {
-            dst_h = ((dst_h / 32) - 1) * 32;
-            dst_h = dst_h.max(32);
-        }
+        // Integer division already rounds down. Aligned sizes must not shrink.
+        let align = |side: i32| {
+            let blocks = side / 32;
+            let legacy_extra_block = i32::from(!fixed && side % 32 != 0);
+            (blocks - legacy_extra_block).max(1) * 32
+        };
+        let dst_w = align(dst_w);
+        let dst_h = align(dst_h);
         Self {
             src_width: src_w,
             src_height: src_h,
@@ -151,8 +155,9 @@ pub fn resize_bgra(src: &RawBgraImage, dst_w: u32, dst_h: u32) -> RawBgraImage {
     if src.width == dst_w && src.height == dst_h && src.stride == (src.width as usize) * 4 {
         return src.clone();
     }
-    let packed_src: Vec<u8> = if src.stride == (src.width as usize) * 4 {
-        src.data.clone()
+    let packed;
+    let pixels = if src.stride == (src.width as usize) * 4 {
+        src.data.as_slice()
     } else {
         let row_bytes = (src.width as usize) * 4;
         let mut buf = vec![0u8; row_bytes * (src.height as usize)];
@@ -160,10 +165,11 @@ pub fn resize_bgra(src: &RawBgraImage, dst_w: u32, dst_h: u32) -> RawBgraImage {
             buf[y * row_bytes..(y + 1) * row_bytes]
                 .copy_from_slice(&src.data[y * src.stride..y * src.stride + row_bytes]);
         }
-        buf
+        packed = buf;
+        packed.as_slice()
     };
 
-    let src_img = Image::from_vec_u8(src.width, src.height, packed_src, PixelType::U8x4)
+    let src_img = ImageRef::new(src.width, src.height, pixels, PixelType::U8x4)
         .expect("valid src image");
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
@@ -234,12 +240,19 @@ pub fn resize_within_bounds(src: &RawBgraImage, min_side: i32, max_side: i32) ->
 }
 
 pub fn apply_vertical_letterbox(src: &RawBgraImage, wh_ratio: f32, min_height: i32) -> (RawBgraImage, i32) {
+    let (image, top) = letterbox(std::borrow::Cow::Borrowed(src), wh_ratio, min_height);
+    (image.into_owned(), top)
+}
+
+pub(super) fn letterbox(
+    src: std::borrow::Cow<'_, RawBgraImage>, wh_ratio: f32, min_height: i32,
+) -> (std::borrow::Cow<'_, RawBgraImage>, i32) {
     let w = src.width as i32;
     let h = src.height as i32;
     let too_wide = wh_ratio > 0.0 && (w as f32 / h as f32) > wh_ratio;
     let too_short = h <= min_height;
     if !too_wide && !too_short {
-        return (src.clone(), 0);
+        return (src, 0);
     }
     let ref_w = if wh_ratio > 0.0 {
         (w as f32 / wh_ratio) as i32
@@ -249,7 +262,7 @@ pub fn apply_vertical_letterbox(src: &RawBgraImage, wh_ratio: f32, min_height: i
     let new_h = ref_w.max(min_height) * 2;
     let pad_h = (new_h - h).abs() / 2;
     if pad_h <= 0 {
-        return (src.clone(), 0);
+        return (src, 0);
     }
     let total_h = (h + 2 * pad_h) as usize;
     let stride = (src.width as usize) * 4;
@@ -260,12 +273,12 @@ pub fn apply_vertical_letterbox(src: &RawBgraImage, wh_ratio: f32, min_height: i
             .copy_from_slice(&src.data[y * src.stride..y * src.stride + stride]);
     }
     (
-        RawBgraImage {
+        std::borrow::Cow::Owned(RawBgraImage {
             data,
             width: src.width,
             height: total_h as u32,
             stride,
-        },
+        }),
         pad_h,
     )
 }

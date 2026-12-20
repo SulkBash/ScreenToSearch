@@ -22,10 +22,15 @@ fn state(dir: &Path, scene: &str) -> SurfaceState {
         RawBgraImage::from_encoded(&std::fs::read(dir.join(format!("{scene}.png"))).unwrap())
             .unwrap();
     assert_eq!((image.width, image.height), (1920, 1080));
+    offscreen_surface(image)
+}
+
+fn offscreen_surface(image: RawBgraImage) -> SurfaceState {
+    let bounds = RectI::new(0, 0, image.width as i32, image.height as i32);
     let frame = MonitorFrame {
         monitor: MonitorInfo {
             device_name: String::from("Offscreen capture"),
-            bounds: RectI::new(0, 0, 1920, 1080),
+            bounds,
             is_primary: true,
             dpi_x: 192,
             dpi_y: 192,
@@ -50,7 +55,7 @@ fn state(dir: &Path, scene: &str) -> SurfaceState {
     surface
 }
 
-fn still(dir: &Path, scene: &str, index: usize, surface: &SurfaceState) {
+fn render_rgba(surface: &SurfaceState) -> Vec<u8> {
     let w = surface.width;
     let h = surface.height;
     let info = BITMAPINFO {
@@ -93,6 +98,141 @@ fn still(dir: &Path, scene: &str, index: usize, surface: &SurfaceState) {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
+    rgba
+}
+
+#[test]
+fn replacement_drag_hides_old_crop_and_actions_but_resize_keeps_them() {
+    let mut surface = offscreen_surface(RawBgraImage {
+        data: vec![255; 1920 * 1080 * 4],
+        width: 1920,
+        height: 1080,
+        stride: 1920 * 4,
+    });
+    let start = PointI::new(1200, 200);
+    surface.start = Some(start);
+    surface.drawing = vec![start, PointI::new(700, 450)];
+    surface.dragging = true;
+    let preview = render_rgba(&surface);
+    surface.dragging = false;
+    let bounds = RectI::new(300, 350, 700, 350);
+    surface.select_shape(bounds, None);
+    assert!(!surface.action_panel_rect.is_empty());
+    surface.dragging = true;
+    assert!(render_rgba(&surface) == preview);
+    surface.active_handle = Some(ResizeHandle::Se);
+    assert_eq!(surface.visible_selection().unwrap().bounds, bounds);
+}
+
+fn ocr_row(y: i32, parts: &[(&str, i32, i32)]) -> OcrLine {
+    let words: Vec<_> = parts.iter().map(|&(text, x, width)| OcrWord {
+        text: text.into(),
+        bounds: PixelBounds::new(x as f64, y as f64, width as f64, 24.0),
+        space_before: Some(true),
+        characters: None,
+    }).collect();
+    let left = words.first().unwrap().bounds.x;
+    let right = words.last().unwrap().bounds.right();
+    OcrLine {
+        bounds: PixelBounds::new(left, y as f64, right - left, 24.0),
+        text: sts_core::text::join_words(&words),
+        words,
+    }
+}
+
+fn sidebar_surface() -> SurfaceState {
+    let mut s = offscreen_surface(RawBgraImage {
+        data: vec![255; 1280 * 540 * 4],
+        width: 1280,
+        height: 540,
+        stride: 1280 * 4,
+    });
+    // OCR merges controls in the player and text in the sidebar into one row.
+    s.lines = vec![
+        ocr_row(200, &[("Previous", 900, 80)]),
+        ocr_row(300, &[("Player", 100, 60), ("Billie", 900, 48), ("Eilish", 954, 50)]),
+        ocr_row(330, &[("1:42", 100, 40), ("CC", 700, 32), ("3:51", 844, 38),
+                       ("Music", 900, 48), ("Video", 954, 50)]),
+        ocr_row(360, &[("Channel", 900, 80)]),
+    ];
+    s.rebuild_text_targets();
+    s
+}
+
+fn highlighted(s: &SurfaceState) -> Vec<(i32, i32)> {
+    let mut positions = Vec::new();
+    s.for_each_text_highlight(|r| positions.push((r.x, r.y)));
+    positions.sort_unstable();
+    positions
+}
+
+#[test]
+fn sidebar_drag_skips_interleaved_controls_in_preview_and_result() {
+    let mut s = sidebar_surface();
+    let a = PointI::new(912, 315);
+    let b = PointI::new(980, 343);
+    for (start, end) in [(a, b), (b, a)] {
+        s.begin_drag(start);
+        s.drawing.push(end);
+        let preview = highlighted(&s);
+        assert_eq!(preview, [(900, 300), (900, 330), (954, 300), (954, 330)]);
+        assert!(s.finish_drag(end));
+        assert_eq!(highlighted(&s), preview);
+        let sel = s.selection.as_ref().unwrap();
+        assert_eq!(sel.text, "Billie Eilish\r\nMusic Video");
+        assert_eq!(sel.bounds, RectI::new(896, 296, 112, 62));
+    }
+    s.begin_drag(a);
+    assert!(s.finish_drag(PointI::new(997, 315)));
+    assert_eq!(s.selection.as_ref().unwrap().text, "Billie Eilish");
+}
+
+#[test]
+fn late_ocr_does_not_change_drag_or_undo_targets() {
+    let mut s = sidebar_surface();
+    let end = PointI::new(980, 343);
+    s.begin_drag(PointI::new(910, 312));
+    s.drawing.push(end);
+    let preview = highlighted(&s);
+    let new_word = PointI::new(920, 280);
+    s.apply_final_ocr(OcrDocument {
+        lines: vec![ocr_row(270, &[("New", 900, 48)]), ocr_row(330, &[("Extra", 736, 60)])],
+        ..Default::default()
+    });
+    assert!(s.find_word_at(new_word, false).is_none());
+    assert_eq!(highlighted(&s), preview);
+    assert!(s.finish_drag(end));
+    assert_eq!(highlighted(&s), preview);
+    assert!(s.find_word_at(new_word, false).is_some());
+    s.clear_selection();
+    s.apply_final_ocr(OcrDocument {
+        lines: vec![ocr_row(410, &[("More", 905, 40)])],
+        ..Default::default()
+    });
+    s.undo();
+    assert_eq!(highlighted(&s), preview);
+}
+
+#[test]
+fn blank_space_and_ctrl_drags_do_not_snap_to_a_text_group() {
+    let mut s = sidebar_surface();
+    let start = PointI::new(860, 307);
+    assert!(s.find_group_at(start, None).is_some());
+    s.begin_drag(start);
+    assert!(s.drag_word_start.is_none());
+    assert!(s.finish_drag(PointI::new(1008, 325)));
+    assert_eq!(s.selection.as_ref().unwrap().text, "Billie Eilish");
+    s.force_crop = true;
+    s.begin_drag(PointI::new(915, 309));
+    assert!(s.finish_drag(PointI::new(983, 340)));
+    let sel = s.selection.as_ref().unwrap();
+    assert!(sel.selected_words.is_none());
+    assert_eq!(sel.bounds, RectI::new(915, 309, 68, 31));
+}
+
+fn still(dir: &Path, scene: &str, index: usize, surface: &SurfaceState) {
+    let rgba = render_rgba(surface);
+    let (w, h) = (surface.width, surface.height);
     image::save_buffer(
         dir.join(format!("{scene}-{index}.png")),
         &rgba,
@@ -195,7 +335,7 @@ fn capture_lasso(dir: &Path, engine: &mut OcrEngine) {
     }
     surface.dragging = false;
     let bounds = lasso_bounds(&points, surface.width, surface.height);
-    surface.select_shape(bounds, Some(points.clone()), false);
+    surface.select_shape(bounds, Some(points.clone()));
     surface.drawing.clear();
     surface.start = None;
     let crop = surface.frame.crop(bounds, Some(&points), true).unwrap();

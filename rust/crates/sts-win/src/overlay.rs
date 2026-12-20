@@ -82,8 +82,6 @@ pub struct PinCaptureRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
     Smart,
-    Text,
-    Rectangle,
     Lasso,
     Eyedropper,
 }
@@ -104,8 +102,6 @@ enum ResizeHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonAction {
     ModeSmart,
-    ModeText,
-    ModeRect,
     ModeLasso,
     ModeEyedropper,
     Close,
@@ -134,14 +130,12 @@ struct UiButton {
 
 #[derive(Debug, Clone)]
 struct SelectionState {
-    mode: SelectionMode,
     bounds: RectI,
     polygon: Option<Vec<PointI>>,
     first_word: Option<usize>,
     selected_words: Option<HashSet<usize>>,
     char_range: Option<OcrTextRange>,
     qr_code: Option<QrCodeTarget>,
-    auto_classify: bool,
     text: String,
     text_ready: bool,
     entities: DetectedEntities,
@@ -195,15 +189,15 @@ struct SurfaceState {
     cursor_pos: Option<PointI>,
 
     dragging: bool,
+    force_crop: bool,
     active_handle: Option<ResizeHandle>,
     resize_origin: RectI,
     start: Option<PointI>,
     drawing: Vec<PointI>,
     drag_word_start: Option<usize>,
-    drag_group: Option<usize>,
+    pending_ocr: Option<OcrDocument>,
 
     hover_word: Option<usize>,
-    hover_char: Option<OcrTextPosition>,
     hover_line: Option<usize>,
     hover_qr: Option<usize>,
     hover_btn: Option<ButtonAction>,
@@ -272,14 +266,14 @@ impl SurfaceState {
             loupe_pinned: false,
             cursor_pos: None,
             dragging: false,
+            force_crop: false,
             active_handle: None,
             resize_origin: RectI::default(),
             start: None,
             drawing: Vec::new(),
             drag_word_start: None,
-            drag_group: None,
+            pending_ocr: None,
             hover_word: None,
-            hover_char: None,
             hover_line: None,
             hover_qr: None,
             hover_btn: None,
@@ -313,6 +307,11 @@ impl SurfaceState {
         if let Ok(renderer) = D2dOverlayRenderer::new(self.hwnd, &self.frame, self.dpi) {
             self.d2d = Some(renderer);
         }
+    }
+
+    // Keep the committed selection for undo, but never paint it behind a new gesture.
+    fn visible_selection(&self) -> Option<&SelectionState> {
+        self.selection.as_ref().filter(|_| !self.dragging || self.active_handle.is_some())
     }
 
     fn has_resizable_rect(&self) -> bool {
@@ -370,7 +369,7 @@ impl SurfaceState {
         }
         self.active_handle.is_some()
             || (self.dragging
-                && matches!(self.mode, SelectionMode::Rectangle | SelectionMode::Lasso))
+                && (self.force_crop || self.mode == SelectionMode::Lasso))
     }
 
     fn is_action_enabled(&self, action: ButtonAction) -> bool {
@@ -417,6 +416,32 @@ impl SurfaceState {
         }
     }
 
+    fn apply_final_ocr(&mut self, doc: OcrDocument) {
+        if doc.lines.is_empty() {
+            return;
+        }
+        if self.dragging && self.drag_word_start.is_some() {
+            // Keep the hit boxes stable until the same gesture has been committed.
+            self.pending_ocr = Some(doc);
+            return;
+        }
+        if self.selection.is_none() && self.history.is_empty() && !self.dragging {
+            self.lines = doc.lines;
+            self.focused_word = None;
+            self.hover_word = None;
+            self.hover_line = None;
+            self.focused_char = 0;
+            self.keyboard_anchor = None;
+        } else {
+            // Append only, so selections and undo snapshots retain their word IDs.
+            let baseline = OcrDocument { text: String::new(), lines: self.lines.clone() };
+            let mut builder = OcrDocumentBuilder::new(&baseline);
+            builder.add(&doc, RectI::new(0, 0, self.width, self.height));
+            self.lines = builder.build().lines;
+        }
+        self.rebuild_text_targets();
+    }
+
     fn rebuild_text_targets(&mut self) {
         let doc = OcrDocument { text: String::new(), lines: self.lines.clone() };
         self.hits = flatten(&doc);
@@ -446,8 +471,6 @@ impl SurfaceState {
         let bh = self.s(34);
         let specs: &[(&str, ButtonAction, i32)] = &[
             ("Smart (A)", ButtonAction::ModeSmart, self.s(86)),
-            ("Text (T)", ButtonAction::ModeText, self.s(76)),
-            ("Rect (R)", ButtonAction::ModeRect, self.s(76)),
             ("Lasso (L)", ButtonAction::ModeLasso, self.s(82)),
             ("Color (E)", ButtonAction::ModeEyedropper, self.s(82)),
             ("Close", ButtonAction::Close, self.s(64)),
@@ -661,7 +684,6 @@ impl SurfaceState {
         self.keyboard_anchor = None;
         self.hover_word = None;
         self.hover_line = None;
-        self.hover_char = None;
         self.hover_qr = None;
         self.hover_handle = None;
         self.layout_toolbar();
@@ -751,7 +773,6 @@ impl SurfaceState {
             return;
         }
         self.commit(SelectionState {
-            mode: SelectionMode::Smart,
             bounds: qr.bounds,
             polygon: None,
             first_word: None,
@@ -759,7 +780,6 @@ impl SurfaceState {
             char_range: None,
             text: qr.text.clone(),
             qr_code: Some(qr),
-            auto_classify: false,
             text_ready: true,
             entities: DetectedEntities::default(),
         });
@@ -774,14 +794,12 @@ impl SurfaceState {
         let set: HashSet<usize> = (lo..=hi).collect();
         let txt = text_between(&self.hits, lo, hi);
         self.commit(SelectionState {
-            mode: SelectionMode::Text,
             bounds,
             polygon: None,
             first_word: Some(lo),
             selected_words: Some(set),
             char_range: None,
             qr_code: None,
-            auto_classify: false,
             text: txt,
             text_ready: true,
             entities: DetectedEntities::default(),
@@ -794,14 +812,12 @@ impl SurfaceState {
         if bounds.is_empty() { return; }
         let set: HashSet<usize> = g.word_indices.iter().copied().collect();
         self.commit(SelectionState {
-            mode: SelectionMode::Text,
             bounds,
             polygon: None,
             first_word: g.word_indices.first().copied(),
             selected_words: Some(set),
             char_range: None,
             qr_code: None,
-            auto_classify: false,
             text: g.text.clone(),
             text_ready: true,
             entities: DetectedEntities::default(),
@@ -814,59 +830,54 @@ impl SurfaceState {
         if bounds.is_empty() { return; }
         let txt = text_for_range(&self.hits, range, &words);
         self.commit(SelectionState {
-            mode: SelectionMode::Text,
             bounds,
             polygon: None,
             first_word: Some(range.first.word_index),
             selected_words: None,
             char_range: Some(range),
             qr_code: None,
-            auto_classify: false,
             text: txt,
             text_ready: true,
             entities: DetectedEntities::default(),
         });
     }
 
-    fn select_at_point(&mut self, gi: usize, word_index: Option<usize>, pt: PointI) {
-        if self.mode == SelectionMode::Text {
-            if let Some(wi) = word_index {
-                let pos = position_at(&self.hits, wi, pt);
-                self.focused_word = Some(pos.word_index);
-                self.focused_char = pos.character_index;
-                self.keyboard_anchor = Some(pos);
-                self.select_characters(OcrTextRange::between(pos, pos));
-                return;
-            }
-        }
-        let g = self.groups[gi].clone();
-        if let Some((f, l)) = tap_range(&self.hits, &g, word_index, self.mode == SelectionMode::Text) {
+    fn select_at_point(&mut self, point: PointI) -> bool {
+        // A group's bounding box may span empty space between unrelated labels.
+        let Some(wi) = self.find_word_at(point, true) else { return false };
+        let Some(gi) = self.word_groups[wi] else { return false };
+        if let Some((f, l)) = tap_range(&self.hits, &self.groups[gi], Some(wi), false) {
             self.select_words(f, l);
         } else {
             self.select_group(gi);
         }
+        true
     }
 
-    fn select_spatial_words(&mut self, area: RectI, words: &[usize]) {
+    fn select_spatial_words(&mut self, area: Option<RectI>, words: &[usize]) {
         let wb = word_bounds(words.iter().map(|&i| &self.hits[i].word), (self.width, self.height));
-        let bounds = area.union(wb);
+        let bounds = area.map_or(wb, |r| r.union(wb));
+        // Shift+arrow extends contiguous word ranges. Never bridge a skipped column.
+        let first_word = if area.is_none() && words.windows(2).all(|w| w[1] == w[0] + 1) {
+            words.first().copied()
+        } else {
+            None
+        };
         let txt = text_for_indices(&self.hits, words);
         self.commit(SelectionState {
-            mode: SelectionMode::Text,
             bounds,
             polygon: None,
-            first_word: None,
+            first_word,
             selected_words: Some(words.iter().copied().collect()),
             char_range: None,
             qr_code: None,
-            auto_classify: false,
             text: txt,
             text_ready: true,
             entities: DetectedEntities::default(),
         });
     }
 
-    fn select_shape(&mut self, bounds: RectI, polygon: Option<Vec<PointI>>, auto_classify: bool) {
+    fn select_shape(&mut self, bounds: RectI, polygon: Option<Vec<PointI>>) {
         if bounds.width < 8 || bounds.height < 8 {
             return;
         }
@@ -881,14 +892,12 @@ impl SurfaceState {
         };
 
         self.commit(SelectionState {
-            mode: if auto_classify { SelectionMode::Rectangle } else { self.mode },
             bounds,
             polygon,
             first_word: None,
             selected_words: None,
             char_range: None,
             qr_code: None,
-            auto_classify,
             text: String::new(),
             text_ready: false,
             entities: DetectedEntities::default(),
@@ -966,7 +975,7 @@ impl SurfaceState {
             self.execute_action(ButtonAction::CopyQrContents);
         } else if sel.text_ready && !sel.text.trim().is_empty() {
             self.execute_action(ButtonAction::CopyText);
-        } else if sel.mode == SelectionMode::Rectangle || sel.mode == SelectionMode::Lasso {
+        } else if sel.polygon.is_some() || self.has_resizable_rect() {
             self.execute_action(ButtonAction::CopyImage);
         }
     }
@@ -974,8 +983,6 @@ impl SurfaceState {
     fn execute_action(&mut self, action: ButtonAction) {
         match action {
             ButtonAction::ModeSmart => self.set_mode(SelectionMode::Smart),
-            ButtonAction::ModeText => self.set_mode(SelectionMode::Text),
-            ButtonAction::ModeRect => self.set_mode(SelectionMode::Rectangle),
             ButtonAction::ModeLasso => self.set_mode(SelectionMode::Lasso),
             ButtonAction::ModeEyedropper => self.set_mode(SelectionMode::Eyedropper),
             ButtonAction::Close => self.close_all(),
@@ -1144,7 +1151,7 @@ impl SurfaceState {
         d2d.draw_frame_with_scrim(self.scrim_alpha);
 
         // 2. Unshaded selection area + border / resize handles
-        if let Some(sel) = &self.selection {
+        if let Some(sel) = self.visible_selection() {
             if sel.qr_code.is_none() || self.mode != SelectionMode::Smart {
                 if let Some(poly) = sel.polygon.as_deref().filter(|p| p.len() >= 3) {
                     d2d.draw_unshaded_polygon(sel.bounds, poly);
@@ -1156,59 +1163,20 @@ impl SurfaceState {
             }
         }
 
-        // 3. Smart/Text Live Text-style soft pill highlights
-        if matches!(self.mode, SelectionMode::Smart | SelectionMode::Text) {
-            let (drag_range, drag_char_range, sel_words) = self.active_text_highlights();
-            if let Some(cr) = drag_char_range {
-                for wi in cr.first.word_index..=cr.last.word_index.min(self.hits.len().saturating_sub(1)) {
-                    let w = &self.hits[wi].word;
-                    let (f, l) = character_indices(cr, wi, w);
-                    d2d.draw_text_pill(selected_bounds(w, f, l).to_rect_i32());
-                }
-            } else if let Some((lo, hi)) = drag_range {
-                for wi in lo..=hi.min(self.hits.len().saturating_sub(1)) {
-                    d2d.draw_text_pill(self.hits[wi].word.bounds.to_rect_i32());
-                }
-            } else if let Some(words) = sel_words {
-                for &wi in words {
-                    if wi < self.hits.len() {
-                        d2d.draw_text_pill(self.hits[wi].word.bounds.to_rect_i32());
-                    }
-                }
-            }
-
-            for focus_wi in [
-                self.hover_word,
-                if self.focused_word != self.hover_word { self.focused_word } else { None },
-            ] {
-                if let Some(wi) = focus_wi {
-                    if wi < self.hits.len() {
-                        let b = self.focus_box_for_word(wi);
-                        d2d.draw_hover_pill(b);
-                    }
-                }
-            }
-        }
-
-        // 4. Smart mode QR & barcode highlights with format badge
+        // 3. Smart mode QR & barcode highlights with format badge
         if self.mode == SelectionMode::Smart && !self.qr_targets.is_empty() {
             for (qi, qr) in self.qr_targets.iter().enumerate() {
                 let active = self.hover_qr == Some(qi)
-                    || self.selection.as_ref().and_then(|s| s.qr_code.as_ref()) == Some(qr);
+                    || self.visible_selection().and_then(|s| s.qr_code.as_ref()) == Some(qr);
                 d2d.draw_barcode_highlight(qr.bounds, active, qr.format.display_name(), self.dpi);
             }
         }
 
-        // 5. Active drag preview (rectangle or smooth Bezier lasso)
+        // 4. Active drag preview (rectangle or smooth Bezier lasso)
         if self.dragging && self.active_handle.is_none() {
             if let (Some(start), Some(&end)) = (self.start, self.drawing.last()) {
                 if !is_tap(start, end) {
-                    let area_drag = self.mode == SelectionMode::Rectangle
-                        || (self.mode == SelectionMode::Smart && self.drag_group.is_none())
-                        || (matches!(self.mode, SelectionMode::Smart | SelectionMode::Text)
-                            && self.drag_group.is_some()
-                            && self.find_word_at(end, true).is_none());
-                    if area_drag {
+                    if self.is_area_drag(end) {
                         let r = rect_between(start, end, self.width, self.height);
                         d2d.draw_unshaded_rect(r);
                         d2d.draw_selection_rect(r, false, self.dpi);
@@ -1220,12 +1188,29 @@ impl SurfaceState {
             }
         }
 
+        // 5. Draw text after the preview restores the unshaded screenshot.
+        if self.mode == SelectionMode::Smart {
+            self.for_each_text_highlight(|r| d2d.draw_text_pill(r));
+
+            for focus_wi in [
+                self.hover_word,
+                if self.focused_word != self.hover_word { self.focused_word } else { None },
+            ] {
+                if let Some(wi) = focus_wi {
+                    if wi < self.hits.len() {
+                        let b = self.hits[wi].word.bounds.to_rect_i32();
+                        d2d.draw_hover_pill(b);
+                    }
+                }
+            }
+        }
+
         // 6. Floating translucent glass toolbar, action bar, and QR/barcode panel
         self.draw_d2d_panel(d2d, self.toolbar_rect, &self.toolbar_buttons, None, true);
-        if !self.action_panel_rect.is_empty() {
+        if self.visible_selection().is_some() && !self.action_panel_rect.is_empty() {
             self.draw_d2d_panel(d2d, self.action_panel_rect, &self.action_buttons, None, false);
         }
-        if !self.qr_panel_rect.is_empty() {
+        if self.visible_selection().is_some() && !self.qr_panel_rect.is_empty() {
             let qr_info = self
                 .selection
                 .as_ref()
@@ -1243,7 +1228,7 @@ impl SurfaceState {
             );
         }
 
-        // 7. Pixel magnifying loupe (Eyedropper, Rectangle/Lasso drag, Resize, Alt, or Z toggle)
+        // 7. Pixel magnifying loupe (Eyedropper, Ctrl/Lasso drag, Resize, Alt, or Z toggle)
         if self.show_loupe_now() {
             if let Some(cur) = self.cursor_pos {
                 d2d.draw_loupe(
@@ -1308,8 +1293,6 @@ impl SurfaceState {
             let active_mode = matches!(
                 (btn.action, self.mode),
                 (ButtonAction::ModeSmart, SelectionMode::Smart)
-                    | (ButtonAction::ModeText, SelectionMode::Text)
-                    | (ButtonAction::ModeRect, SelectionMode::Rectangle)
                     | (ButtonAction::ModeLasso, SelectionMode::Lasso)
                     | (ButtonAction::ModeEyedropper, SelectionMode::Eyedropper)
             );
@@ -1361,57 +1344,135 @@ impl SurfaceState {
         }
     }
 
-    fn active_text_highlights(&self) -> (Option<(usize, usize)>, Option<OcrTextRange>, Option<&HashSet<usize>>) {
-        let mut drag_range: Option<(usize, usize)> = None;
-        let mut drag_char_range: Option<OcrTextRange> = None;
-        let mut sel_words: Option<&HashSet<usize>> = None;
+    fn begin_drag(&mut self, pt: PointI) {
+        self.keyboard_anchor = None;
+        self.hover_word = None;
+        self.focused_word = None;
+        self.drag_word_start = None;
+        if self.mode == SelectionMode::Smart && !self.force_crop {
+            // Empty space inside a large text group still starts a box drag.
+            self.drag_word_start = self.find_word_at(pt, false);
+            if let Some(wi) = self.drag_word_start {
+                self.focused_word = Some(wi);
+                self.focused_char = position_at(&self.hits, wi, pt).character_index;
+            }
+        }
+        let clamped = self.clamp(pt);
+        self.start = Some(clamped);
+        self.drawing.clear();
+        self.drawing.push(clamped);
+        self.dragging = true;
+    }
 
-        if self.dragging && self.active_handle.is_none() {
-            if let (Some(gi), Some(start), Some(&end)) = (self.drag_group, self.start, self.drawing.last()) {
-                if is_tap(start, end) {
-                    if self.mode == SelectionMode::Text {
-                        if let Some(wi) = self.drag_word_start {
-                            let pos = position_at(&self.hits, wi, start);
-                            drag_char_range = Some(OcrTextRange::between(pos, pos));
-                        }
-                    } else if let Some((f, l)) = tap_range(&self.hits, &self.groups[gi], self.drag_word_start, false) {
-                        drag_range = Some((f, l));
+    fn finish_drag(&mut self, end: PointI) -> bool {
+        self.dragging = false;
+        let mut made_selection = false;
+        if let Some(start) = self.start {
+            if self.force_crop {
+                let bounds = rect_between(start, end, self.width, self.height);
+                if bounds.width >= 8 && bounds.height >= 8 {
+                    self.select_shape(bounds, None);
+                    made_selection = true;
+                }
+            } else if is_tap(start, end) {
+                if let Some(qi) = self.find_qr_at(start) {
+                    self.select_qr(qi);
+                    made_selection = true;
+                } else if self.mode == SelectionMode::Smart {
+                    made_selection = self.select_at_point(start);
+                    if !made_selection {
+                        self.recognize_at_point(end);
                     }
-                } else if let (Some(ws), Some(we)) = (self.drag_word_start, self.find_word_at(end, true)) {
-                    if self.mode == SelectionMode::Smart {
-                        drag_range = Some((ws.min(we), ws.max(we)));
-                    } else {
-                        drag_char_range = Some(OcrTextRange::between(
-                            position_at(&self.hits, ws, start),
-                            position_at(&self.hits, we, end),
-                        ));
+                }
+            } else if self.mode == SelectionMode::Smart {
+                made_selection = self.finish_smart_drag(start, end);
+            } else if self.mode == SelectionMode::Lasso {
+                self.drawing.push(end);
+                let poly = self.drawing.clone();
+                let bounds = lasso_bounds(&poly, self.width, self.height);
+                self.select_shape(bounds, Some(poly));
+                made_selection = true;
+            }
+        }
+        self.start = None;
+        self.drawing.clear();
+        self.drag_word_start = None;
+        if let Some(doc) = self.pending_ocr.take() {
+            self.apply_final_ocr(doc);
+        }
+        self.force_crop = false;
+        made_selection
+    }
+
+    fn is_area_drag(&self, end: PointI) -> bool {
+        self.mode == SelectionMode::Smart
+            && (self.drag_word_start.is_none() || self.find_word_at(end, false).is_none())
+    }
+
+    // A screen-wide OCR row can contain several unrelated columns. Snap the
+    // gesture to the two words, then test geometry, never the intervening IDs.
+    fn text_drag_words(&self, first: usize, end: PointI) -> Vec<usize> {
+        let start_box = self.hits[first].word.bounds.to_rect_i32();
+        let end_box = self.find_word_at(end, false)
+            .map(|i| self.hits[i].word.bounds.to_rect_i32())
+            .unwrap_or(RectI::new(end.x, end.y, 1, 1));
+        words_inside(&self.hits, start_box.union(end_box))
+    }
+
+    fn finish_smart_drag(&mut self, start: PointI, end: PointI) -> bool {
+        let area = rect_between(start, end, self.width, self.height);
+        if let Some(first) = self.drag_word_start {
+            let words = self.text_drag_words(first, end);
+            if let Some(last) = self.find_word_at(end, false) {
+                self.focused_word = Some(last);
+                self.focused_char = position_at(&self.hits, last, end).character_index;
+                self.select_spatial_words(None, &words);
+            } else {
+                self.select_spatial_words(Some(area), &words);
+            }
+        } else if area.width >= 8 && area.height >= 8 {
+            let words = words_inside(&self.hits, area);
+            if words.is_empty() {
+                self.select_shape(area, None);
+            } else {
+                self.select_spatial_words(Some(area), &words);
+            }
+        } else {
+            self.recognize_at_point(end);
+            return false;
+        }
+        true
+    }
+
+    fn for_each_text_highlight(&self, mut draw: impl FnMut(RectI)) {
+        if self.dragging && self.active_handle.is_none() {
+            if let (Some(first), Some(start), Some(&end)) = (self.drag_word_start, self.start, self.drawing.last()) {
+                if is_tap(start, end) {
+                    if let Some(gi) = self.word_groups[first] {
+                        if let Some((lo, hi)) = tap_range(&self.hits, &self.groups[gi], Some(first), false) {
+                            for hit in &self.hits[lo..=hi] {
+                                draw(hit.word.bounds.to_rect_i32());
+                            }
+                        }
+                    }
+                } else {
+                    for i in self.text_drag_words(first, end) {
+                        draw(self.hits[i].word.bounds.to_rect_i32());
                     }
                 }
             }
-        } else if let Some(sel) = &self.selection {
-            if sel.mode == SelectionMode::Text {
-                sel_words = sel.selected_words.as_ref();
-                drag_char_range = sel.char_range;
+        } else if let Some(sel) = self.visible_selection() {
+            if let Some(cr) = sel.char_range {
+                for wi in cr.first.word_index..=cr.last.word_index {
+                    let w = &self.hits[wi].word;
+                    let (f, l) = character_indices(cr, wi, w);
+                    draw(selected_bounds(w, f, l).to_rect_i32());
+                }
+            } else if let Some(words) = &sel.selected_words {
+                for &wi in words {
+                    draw(self.hits[wi].word.bounds.to_rect_i32());
+                }
             }
-        }
-        (drag_range, drag_char_range, sel_words)
-    }
-
-    fn focus_box_for_word(&self, wi: usize) -> RectI {
-        if self.mode == SelectionMode::Text {
-            let ci = if Some(wi) == self.hover_word {
-                self.hover_char.map(|p| p.character_index)
-            } else if Some(wi) == self.focused_word {
-                Some(self.focused_char)
-            } else {
-                None
-            };
-            match ci {
-                Some(c) => selected_bounds(&self.hits[wi].word, c, c).to_rect_i32(),
-                None => self.hits[wi].word.bounds.to_rect_i32(),
-            }
-        } else {
-            self.hits[wi].word.bounds.to_rect_i32()
         }
     }
 
@@ -1435,7 +1496,7 @@ impl SurfaceState {
             let old_src = SelectObject(src_dc, self.shaded_dib.into());
             let _ = BitBlt(mem_dc, 0, 0, clip.width, clip.height, Some(src_dc), clip.x, clip.y, SRCCOPY);
 
-            if let Some(sel) = &self.selection {
+            if let Some(sel) = self.visible_selection() {
                 if sel.qr_code.is_none() || self.mode != SelectionMode::Smart {
                     let inter = sel.bounds.intersect(clip);
                     if !inter.is_empty() {
@@ -1476,39 +1537,17 @@ impl SurfaceState {
                 }
             }
 
-            if matches!(self.mode, SelectionMode::Smart | SelectionMode::Text) {
-                let (drag_range, drag_char_range, sel_words) = self.active_text_highlights();
-                if let Some(cr) = drag_char_range {
-                    for wi in cr.first.word_index..=cr.last.word_index.min(self.hits.len().saturating_sub(1)) {
-                        let w = &self.hits[wi].word;
-                        let (f, l) = character_indices(cr, wi, w);
-                        let r = selected_bounds(w, f, l).to_rect_i32();
-                        if r.inflate(2, 2).intersects(clip) {
-                            draw_highlight_box(mem_dc, r, ox, oy);
-                        }
+            if self.mode == SelectionMode::Smart {
+                self.for_each_text_highlight(|r| {
+                    if r.inflate(2, 2).intersects(clip) {
+                        draw_highlight_box(mem_dc, r, ox, oy);
                     }
-                } else if let Some((lo, hi)) = drag_range {
-                    for wi in lo..=hi.min(self.hits.len().saturating_sub(1)) {
-                        let r = self.hits[wi].word.bounds.to_rect_i32();
-                        if r.inflate(2, 2).intersects(clip) {
-                            draw_highlight_box(mem_dc, r, ox, oy);
-                        }
-                    }
-                } else if let Some(words) = sel_words {
-                    for &wi in words {
-                        if wi < self.hits.len() {
-                            let r = self.hits[wi].word.bounds.to_rect_i32();
-                            if r.inflate(2, 2).intersects(clip) {
-                                draw_highlight_box(mem_dc, r, ox, oy);
-                            }
-                        }
-                    }
-                }
+                });
 
                 for focus_wi in [self.hover_word, if self.focused_word != self.hover_word { self.focused_word } else { None }] {
                     if let Some(wi) = focus_wi {
                         if wi < self.hits.len() {
-                            let b = self.focus_box_for_word(wi);
+                            let b = self.hits[wi].word.bounds.to_rect_i32();
                             if b.inflate(2, 2).intersects(clip) {
                                 draw_focus_rect(mem_dc, b, ox, oy);
                             }
@@ -1542,7 +1581,7 @@ impl SurfaceState {
                         SRCCOPY,
                     );
                     let is_active = self.hover_qr == Some(qi)
-                        || self.selection.as_ref().and_then(|s| s.qr_code.as_ref()) == Some(qr);
+                        || self.visible_selection().and_then(|s| s.qr_code.as_ref()) == Some(qr);
                     let old_p = SelectObject(mem_dc, edge_pen.into());
                     let _ = Rectangle(mem_dc, qr.bounds.left() + ox, qr.bounds.top() + oy, qr.bounds.right() + ox, qr.bounds.bottom() + oy);
                     SelectObject(mem_dc, if is_active { active_pen.into() } else { border_pen.into() });
@@ -1558,12 +1597,7 @@ impl SurfaceState {
             if self.dragging && self.active_handle.is_none() {
                 if let (Some(start), Some(&end)) = (self.start, self.drawing.last()) {
                     if !is_tap(start, end) {
-                        let area_drag = self.mode == SelectionMode::Rectangle
-                            || (self.mode == SelectionMode::Smart && self.drag_group.is_none())
-                            || (matches!(self.mode, SelectionMode::Smart | SelectionMode::Text)
-                                && self.drag_group.is_some()
-                                && self.find_word_at(end, true).is_none());
-                        if area_drag {
+                        if self.is_area_drag(end) {
                             let r = rect_between(start, end, self.width, self.height);
                             draw_outline(mem_dc, r, None, ox, oy);
                         }
@@ -1583,11 +1617,11 @@ impl SurfaceState {
             }
 
             self.draw_panel_and_buttons(mem_dc, self.toolbar_rect, &self.toolbar_buttons, ox, oy, None, true);
-            if !self.action_panel_rect.is_empty() {
+            if self.visible_selection().is_some() && !self.action_panel_rect.is_empty() {
                 self.draw_panel_and_buttons(mem_dc, self.action_panel_rect, &self.action_buttons, ox, oy, None, false);
             }
-            if !self.qr_panel_rect.is_empty() {
-                let qr_text = self.selection.as_ref().and_then(|s| s.qr_code.as_ref()).map(|q| {
+            if self.visible_selection().is_some() && !self.qr_panel_rect.is_empty() {
+                let qr_text = self.visible_selection().and_then(|s| s.qr_code.as_ref()).map(|q| {
                     parse_code_payload(&q.text, q.format).preview_text()
                 });
                 self.draw_panel_and_buttons(mem_dc, self.qr_panel_rect, &self.qr_buttons, ox, oy, qr_text.as_deref(), false);
@@ -1657,8 +1691,6 @@ impl SurfaceState {
                 let active_mode = matches!(
                     (btn.action, self.mode),
                     (ButtonAction::ModeSmart, SelectionMode::Smart)
-                        | (ButtonAction::ModeText, SelectionMode::Text)
-                        | (ButtonAction::ModeRect, SelectionMode::Rectangle)
                         | (ButtonAction::ModeLasso, SelectionMode::Lasso)
                         | (ButtonAction::ModeEyedropper, SelectionMode::Eyedropper)
                 );
@@ -2068,8 +2100,9 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 st.pick_eyedropper_color(st.clamp(pt), shift);
                 return LRESULT(0);
             }
-            // Check rectangle resize/move handles before starting a new selection
-            if let Some(handle) = st.hit_test_resize_handle(pt) {
+            // Latch Ctrl at mouse-down so the crop stays exact if Ctrl is released first.
+            st.force_crop = st.mode == SelectionMode::Smart && wparam.0 & 0x0008 != 0; // MK_CONTROL
+            if let Some(handle) = st.hit_test_resize_handle(pt).filter(|_| !st.force_crop) {
                 st.active_handle = Some(handle);
                 st.resize_origin = st.selection.as_ref().unwrap().bounds;
                 st.start = Some(st.clamp(pt));
@@ -2079,41 +2112,14 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 return LRESULT(0);
             }
 
-            st.keyboard_anchor = None;
-            if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
-                st.drag_word_start = st.find_word_at(pt, false);
-                st.drag_group = st.find_group_at(pt, st.drag_word_start);
-                if let Some(gi) = st.drag_group {
-                    if st.drag_word_start.is_none() {
-                        st.drag_word_start = st.groups[gi]
-                            .word_indices
-                            .iter()
-                            .copied()
-                            .min_by_key(|&i| {
-                                let r = st.hits[i].word.bounds.to_rect_i32();
-                                dist_sq(pt, PointI::new(r.x + r.width / 2, r.y + r.height / 2))
-                            });
-                    }
-                    if let Some(wi) = st.drag_word_start {
-                        st.focused_word = Some(wi);
-                        st.focused_char = position_at(&st.hits, wi, pt).character_index;
-                    }
-                } else {
-                    st.drag_word_start = None;
-                }
-            }
-            let clamped = st.clamp(pt);
-            st.start = Some(clamped);
-            st.drawing.clear();
-            st.drawing.push(clamped);
-            st.dragging = true;
+            st.begin_drag(pt);
             unsafe { let _ = SetCapture(hwnd); }
             st.invalidate_all();
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let pt = lparam_point(lparam);
-            if !st.point_in_ui_panel(pt) && matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
+            if !st.point_in_ui_panel(pt) && st.mode == SelectionMode::Smart {
                 let wi = st.find_word_at(pt, false);
                 if let Some(gi) = st.find_group_at(pt, wi) {
                     st.dragging = false;
@@ -2162,7 +2168,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     } else {
                         *st.drawing.last_mut().unwrap() = clamped;
                     }
-                    if st.mode == SelectionMode::Rectangle || (st.mode == SelectionMode::Smart && st.drag_group.is_none()) {
+                    if st.mode == SelectionMode::Smart && st.drag_word_start.is_none() {
                         if let Some(s) = st.start {
                             let r1 = rect_between(s, prev, st.width, st.height).inflate(8, 8);
                             let r2 = rect_between(s, clamped, st.width, st.height).inflate(8, 8);
@@ -2192,21 +2198,15 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             let text_mode = btn.is_none()
                 && hh.is_none()
                 && qr.is_none()
-                && matches!(st.mode, SelectionMode::Smart | SelectionMode::Text);
+                && st.mode == SelectionMode::Smart;
             let hw = if text_mode { st.find_word_at(pt, false) } else { None };
             let hl = if text_mode { st.find_group_at(pt, hw) } else { None };
-            let hc = if st.mode == SelectionMode::Text {
-                hw.map(|wi| position_at(&st.hits, wi, pt))
-            } else {
-                None
-            };
-            if hw != st.hover_word || hl != st.hover_line || qr != st.hover_qr || hc != st.hover_char {
+            if hw != st.hover_word || hl != st.hover_line || qr != st.hover_qr {
                 let old_w = st.hover_word;
                 let old_q = st.hover_qr;
                 st.hover_word = hw;
                 st.hover_line = hl;
                 st.hover_qr = qr;
-                st.hover_char = hc;
                 for wi in [old_w, hw].into_iter().flatten() {
                     if wi < st.hits.len() {
                         st.invalidate_rect(st.hits[wi].word.bounds.to_rect_i32().inflate(4, 4));
@@ -2228,87 +2228,22 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 return LRESULT(0);
             }
             unsafe { let _ = ReleaseCapture(); }
-            st.dragging = false;
             let shift_held = unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 };
             let end = st.clamp(lparam_point(lparam));
 
             if st.active_handle.take().is_some() {
+                st.dragging = false;
                 st.start = None;
                 if let Some(bounds) = st.selection.as_ref().map(|s| s.bounds) {
                     if bounds.width >= 8 && bounds.height >= 8 {
-                        st.select_shape(bounds, None, false);
+                        st.select_shape(bounds, None);
                     }
                 }
                 st.invalidate_all();
                 return LRESULT(0);
             }
 
-            let mut made_selection = false;
-            if let Some(start) = st.start {
-                if is_tap(start, end) {
-                    if let Some(qi) = st.find_qr_at(start) {
-                        st.select_qr(qi);
-                        made_selection = true;
-                    } else if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) && st.drag_group.is_some() {
-                        st.select_at_point(st.drag_group.unwrap(), st.drag_word_start, start);
-                        made_selection = true;
-                    } else if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) {
-                        st.recognize_at_point(end);
-                    }
-                } else if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) && st.drag_group.is_some() {
-                    if let (Some(ws), Some(we)) = (st.drag_word_start, st.find_word_at(end, true)) {
-                        if st.mode == SelectionMode::Smart {
-                            st.focused_word = Some(we);
-                            st.focused_char = position_at(&st.hits, we, end).character_index;
-                            st.select_words(ws, we);
-                        } else {
-                            let first = position_at(&st.hits, ws, start);
-                            let last = position_at(&st.hits, we, end);
-                            st.focused_word = Some(last.word_index);
-                            st.focused_char = last.character_index;
-                            st.keyboard_anchor = Some(first);
-                            st.select_characters(OcrTextRange::between(first, last));
-                        }
-                        made_selection = true;
-                    } else {
-                        let bounds = rect_between(start, end, st.width, st.height);
-                        let words = words_inside(&st.hits, bounds);
-                        if !words.is_empty() {
-                            st.select_spatial_words(bounds, &words);
-                            made_selection = true;
-                        } else if st.mode == SelectionMode::Smart {
-                            st.select_shape(bounds, None, true);
-                            made_selection = true;
-                        }
-                    }
-                } else if st.mode == SelectionMode::Smart {
-                    let bounds = rect_between(start, end, st.width, st.height);
-                    if bounds.width >= 8 && bounds.height >= 8 {
-                        let words = words_inside(&st.hits, bounds);
-                        if !words.is_empty() {
-                            st.select_spatial_words(bounds, &words);
-                        } else {
-                            st.select_shape(bounds, None, true);
-                        }
-                        made_selection = true;
-                    } else {
-                        st.recognize_at_point(end);
-                    }
-                } else if st.mode == SelectionMode::Rectangle {
-                    st.select_shape(rect_between(start, end, st.width, st.height), None, false);
-                    made_selection = true;
-                } else if st.mode == SelectionMode::Lasso {
-                    st.drawing.push(end);
-                    let poly = st.drawing.clone();
-                    let bounds = lasso_bounds(&poly, st.width, st.height);
-                    st.select_shape(bounds, Some(poly), false);
-                    made_selection = true;
-                }
-            }
-            st.start = None;
-            st.drawing.clear();
-            st.drag_word_start = None;
-            st.drag_group = None;
+            let made_selection = st.finish_drag(end);
             if made_selection {
                 st.maybe_quick_copy(shift_held);
             }
@@ -2320,7 +2255,6 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             st.cursor_pos = None;
             st.hover_word = None;
             st.hover_line = None;
-            st.hover_char = None;
             st.hover_qr = None;
             st.hover_btn = None;
             st.hover_handle = None;
@@ -2381,8 +2315,6 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 0x50 => st.execute_action(ButtonAction::PinImage), // P pins selection
                 0x2E | 0x08 => st.clear_selection(), // Delete / Backspace
                 0x41 => st.set_mode(SelectionMode::Smart), // A
-                0x54 => st.set_mode(SelectionMode::Text), // T
-                0x52 => st.set_mode(SelectionMode::Rectangle), // R
                 0x4C => st.set_mode(SelectionMode::Lasso), // L
                 0x45 => st.set_mode(SelectionMode::Eyedropper), // E
                 0x51 if st.mode == SelectionMode::Smart && !st.qr_targets.is_empty() => {
@@ -2391,7 +2323,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     let next = cur.map_or(0, |i| (i + 1) % st.qr_targets.len());
                     st.select_qr(next);
                 }
-                0x25..=0x28 if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) && !st.hits.is_empty() => {
+                0x25..=0x28 if st.mode == SelectionMode::Smart && !st.hits.is_empty() => {
                     let step = if vk == 0x25 || vk == 0x26 { -1 } else { 1 };
                     let old_pos = match st.focused_word {
                         Some(w) => OcrTextPosition { word_index: w, character_index: st.focused_char },
@@ -2399,7 +2331,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     };
                     let next = if st.focused_word.is_none() {
                         old_pos
-                    } else if st.mode == SelectionMode::Text && (vk == 0x25 || vk == 0x27) {
+                    } else if ctrl && (vk == 0x25 || vk == 0x27) {
                         move_character(&st.hits, old_pos, step)
                     } else {
                         let wi = (old_pos.word_index as i32 + step).clamp(0, st.hits.len() as i32 - 1) as usize;
@@ -2410,7 +2342,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     };
                     st.focused_word = Some(next.word_index);
                     st.focused_char = next.character_index;
-                    if shift && st.mode == SelectionMode::Text {
+                    if shift && ctrl {
                         let anchor = *st.keyboard_anchor.get_or_insert(old_pos);
                         st.select_characters(OcrTextRange::between(anchor, next));
                     } else if shift {
@@ -2422,9 +2354,9 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     }
                     st.invalidate_all();
                 }
-                0x0D | 0x20 if matches!(st.mode, SelectionMode::Smart | SelectionMode::Text) => {
+                0x0D | 0x20 if st.mode == SelectionMode::Smart => {
                     if let Some(fw) = st.focused_word {
-                        if st.mode == SelectionMode::Text {
+                        if ctrl {
                             let pos = OcrTextPosition { word_index: fw, character_index: st.focused_char };
                             st.keyboard_anchor = Some(pos);
                             st.select_characters(OcrTextRange::between(pos, pos));
@@ -2448,7 +2380,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         }
         WM_APP_OCR_PARTIAL => {
             let doc = unsafe { Box::from_raw(lparam.0 as *mut OcrDocument) };
-            if st.selection.is_none() && !st.dragging && !doc.lines.is_empty() {
+            if st.selection.is_none() && st.history.is_empty() && !st.dragging && !doc.lines.is_empty() {
                 st.lines = doc.lines;
                 st.rebuild_text_targets();
                 st.invalidate_all();
@@ -2459,23 +2391,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             let doc = unsafe { Box::from_raw(lparam.0 as *mut OcrDocument) };
             st.ocr_scanning = false;
             st.layout_toolbar();
-            if !doc.lines.is_empty() {
-                if st.selection.is_none() && !st.dragging {
-                    st.lines = doc.lines;
-                    st.focused_word = None;
-                    st.hover_word = None;
-                    st.hover_line = None;
-                    st.focused_char = 0;
-                    st.keyboard_anchor = None;
-                    st.hover_char = None;
-                } else {
-                    let baseline = OcrDocument { text: String::new(), lines: st.lines.clone() };
-                    let mut builder = OcrDocumentBuilder::new(&baseline);
-                    builder.add(&doc, RectI::new(0, 0, st.width, st.height));
-                    st.lines = builder.build().lines;
-                }
-                st.rebuild_text_targets();
-            }
+            st.apply_final_ocr(*doc);
             st.invalidate_all();
             LRESULT(0)
         }
@@ -2486,9 +2402,6 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     sel.text = msg.text;
                     sel.text_ready = true;
                     sel.entities = detect_entities(&sel.text);
-                    if sel.auto_classify && !sel.text.is_empty() {
-                        sel.mode = SelectionMode::Text;
-                    }
                     st.layout_selection_panels();
                     st.invalidate_all();
                 }
@@ -2497,22 +2410,13 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         }
         WM_APP_POINT_OCR => {
             let msg = unsafe { Box::from_raw(lparam.0 as *mut PointOcrMsg) };
-            if msg.version == st.selection_version {
+            if !st.dragging && msg.version == st.selection_version {
                 let baseline = OcrDocument { text: String::new(), lines: st.lines.clone() };
                 let mut builder = OcrDocumentBuilder::new(&baseline);
                 builder.add(&msg.doc, msg.area);
                 st.lines = builder.build().lines;
                 st.rebuild_text_targets();
-                let wi = st.find_word_at(msg.point, false);
-                if let Some(gi) = st.find_group_at(msg.point, wi) {
-                    let chosen = wi.or_else(|| {
-                        st.groups[gi].word_indices.iter().copied().min_by_key(|&i| {
-                            let r = st.hits[i].word.bounds.to_rect_i32();
-                            dist_sq(msg.point, PointI::new(r.x + r.width / 2, r.y + r.height / 2))
-                        })
-                    });
-                    st.select_at_point(gi, chosen, msg.point);
-                }
+                st.select_at_point(msg.point);
                 st.invalidate_all();
             }
             LRESULT(0)

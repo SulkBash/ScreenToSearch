@@ -3,6 +3,10 @@ name = "sts-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Experimental until the single-pass accuracy and latency comparison is reviewed.
+ocr-rounding = []
+
 [dependencies]
 fast_image_resize = { version = "5", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
@@ -16,6 +20,9 @@ thiserror = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic", "ndarray", "directml"] }
+
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+sha2 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic", "ndarray", "coreml"] }
