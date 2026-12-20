@@ -29,6 +29,8 @@ Place `onnxruntime.dll` (ONNX Runtime v1.20+) and `models/v6/` beside `target/re
 
 ## Self-Tests
 
+See [OCR benchmarks](../benchmarks/ocr/README.md) for the Windows desktop fixtures, scoring scripts and timing reports.
+
 ```powershell
 .\ScreenToSearch.exe --ocr-image-report ..\docs\media\wikipedia-reference.png wiki-report.json
 .\ScreenToSearch.exe --stage2-selftest stage2-report.json

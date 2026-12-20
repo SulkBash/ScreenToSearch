@@ -108,7 +108,7 @@ const ORDERS: [[usize; 3]; 6] = [
 
 // One detector invocation per trial. Decode and session startup are outside the timer.
 #[test]
-#[ignore = "Requires local models and benchmark fixtures. See tools/ocr_rounding_fixture.ps1"]
+#[ignore = "Requires local models and benchmark fixtures. See benchmarks/ocr/ocr_rounding_fixture.ps1"]
 fn benchmark_rounding() {
     assert!(!cfg!(debug_assertions), "use cargo test --release");
     let rust = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

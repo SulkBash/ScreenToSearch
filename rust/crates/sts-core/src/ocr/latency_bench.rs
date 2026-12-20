@@ -116,8 +116,8 @@ fn detector_settings() {
     }
 }
 
-// Use the same PNG/TSV pairs as tools/ocr_rounding_fixture.ps1. Keep the first
-// scan per size as a warmup. Each timed scan targets a different labeled region.
+// Use the PNG/TSV pairs from benchmarks/ocr/ocr_rounding_fixture.ps1.
+// Warm up once per size, then target a different labeled region on each scan.
 #[test]
 #[ignore = "requires release build, local OCR models, runtime and PNG/TSV fixtures"]
 fn cursor_latency() {
